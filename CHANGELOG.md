@@ -2,7 +2,9 @@
 
 # Kafka UI Debugger Changelog
 
-## [1.0.2]
+## Unreleased
+
+## 1.0.2
 
 ### Added
 
@@ -10,13 +12,11 @@
     - Improved performance when handling large volumes of messages.
     - Enhanced filtering capabilities for better message inspection.
 
-## [1.0.1] - 2026-11-26
+## 1.0.1 - 2026-11-26
 
 Full Changelog: https://github.com/EdwardLTC/kafka-ui-debugger/commits/1.0.1
 
-## [Unreleased]
-
-## [1.0.0] - 2026-11-26
+## 1.0.0 - 2026-11-26
 
 ### Added
 
