@@ -1,13 +1,20 @@
 package dev.edward.kafkadebugger.ui
 
+import com.intellij.icons.AllIcons
 import com.intellij.ide.setToolTipText
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.util.text.HtmlChunk
+import com.intellij.ui.ColoredListCellRenderer
+import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
-import com.intellij.ui.components.*
+import com.intellij.ui.SimpleTextAttributes
+import com.intellij.ui.components.JBCheckBox
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextField
 import com.intellij.ui.table.JBTable
 import com.intellij.ui.treeStructure.Tree
 import com.intellij.util.ui.JBUI
@@ -18,9 +25,11 @@ import dev.edward.kafkadebugger.proto.ProtoRegistryService
 import dev.edward.kafkadebugger.proto.ProtoTreeNode
 import dev.edward.kafkadebugger.state.KafkaDebuggerSettingsState
 import java.awt.BorderLayout
+import java.awt.Dimension
 import java.awt.FlowLayout
-import java.awt.Font
 import java.awt.datatransfer.StringSelection
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -32,8 +41,14 @@ import javax.swing.table.DefaultTableModel
 import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
 
+/**
+ * Message debugger.
+ *
+ * Layout: a wrapping query bar (never clips), a message table with its own filter bar, and a detail pane
+ * (metadata chips + IDE editor with JSON highlighting) that can sit below or beside the table.
+ */
 class ConsumerPanel(
-    project: Project,
+    private val project: Project,
     private val onReplayRequested: (topic: String, key: String?, payload: String, headers: List<MessageHeader>, protoType: String?) -> Unit
 ) : JPanel(BorderLayout()) {
 
@@ -44,249 +59,352 @@ class ConsumerPanel(
     private var currentTopicInfo: TopicInfo? = null
     private val stopSignal = AtomicBoolean(true)
 
+    // Data: allRecords / decodedList / previews are parallel lists; filteredIdx maps table model rows -> allRecords index.
     private val allRecords = mutableListOf<KafkaMessageRecord>()
-    private val filteredRecords = mutableListOf<KafkaMessageRecord>()
-    private val decodedCache = mutableMapOf<Int, DecodedPayload>()
+    private val decodedList = mutableListOf<DecodedPayload>()
+    private val previews = mutableListOf<String>()
+    private val filteredIdx = mutableListOf<Int>()
+    private var selectedIdx: Int? = null
 
-    private val topicCombo = ComboBox<String>().apply { isEditable = true }
+    // ---- Query bar ----
+    private val topicCombo = ComboBox<String>().apply {
+        isEditable = true
+        preferredSize = Dimension(JBUI.scale(220), preferredSize.height)
+    }
     private val partitionCombo = ComboBox(arrayOf("All"))
-    private val modeCombo = ComboBox(ConsumeMode.entries.toTypedArray())
-    private val paramField = JBTextField("100", 7)
-    private val liveTailCheck = JBCheckBox("Live tail", false)
-    private val consumeButton = JButton("Consume")
+    private val modeCombo = ComboBox(ConsumeMode.entries.toTypedArray()).apply {
+        renderer = object : ColoredListCellRenderer<ConsumeMode>() {
+            override fun customizeCellRenderer(
+                list: JList<out ConsumeMode>, value: ConsumeMode?, index: Int, selected: Boolean, hasFocus: Boolean
+            ) {
+                if (value != null) append(modeLabel(value))
+            }
+        }
+    }
+    private val paramLabel = JBLabel("Count").apply { foreground = JBColor.GRAY }
+    private val paramField = JBTextField("100", 8)
+    private val paramPanel = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+        isOpaque = false
+        add(paramLabel)
+        add(paramField)
+    }
+    private val liveTailCheck = JBCheckBox("Live tail", false).apply {
+        setToolTipText(HtmlChunk.text("Keep polling for new messages until you press Stop (pair with 'Latest' to see only new ones)"))
+    }
+    private val consumeButton = JButton("Consume", AllIcons.Actions.Execute)
     private val clearButton = JButton("Clear")
 
-    private val protoTypeCombo = ComboBox<String>()
-    private val stripConfluentCheck = JBCheckBox("Confluent", false).apply {
-        HtmlChunk.text("Strip Confluent Schema Registry wire header")
+    private val protoTypeCombo = ComboBox<String>().apply {
+        preferredSize = Dimension(JBUI.scale(260), preferredSize.height)
     }
-    private val filterField = JBTextField(18).apply {
-        emptyText.text = "Filter key, value, offset..."
+    private val stripConfluentCheck = JBCheckBox("Strip Confluent header", false).apply {
+        setToolTipText(HtmlChunk.text("Strip the 5-byte Confluent Schema Registry wire header before decoding"))
     }
 
-    private val statusLabel = JBLabel("Ready.").apply {
-        foreground = com.intellij.ui.JBColor.GRAY
-        font = font.deriveFont(11f)
+    // ---- Table bar ----
+    private val filterField = JBTextField(22).apply {
+        emptyText.text = "Filter by key, value, offset, header..."
     }
-    private val decoderBadgeLabel = JBLabel("Decoder: -").apply {
-        foreground = com.intellij.ui.JBColor.GRAY
-        font = font.deriveFont(11f)
-    }
+    private val countLabel = JBLabel("0 messages").apply { foreground = JBColor.GRAY }
+    private val autoScrollCheck = JBCheckBox("Auto-scroll", true)
+    private val statusLabel = JBLabel("Ready.").apply { foreground = JBColor.GRAY }
+    private var detailAtBottom = false
+    private val layoutLink = UiKit.link("Detail: right") { toggleDetailPosition() }
 
     private val timeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
         .withZone(ZoneId.systemDefault())
 
     private val messageTableModel = object : DefaultTableModel(
-        arrayOf("Offset", "Part", "Timestamp", "Key", "Value Preview", "Size", "Headers"), 0
+        arrayOf("Offset", "Part", "Timestamp", "Key", "Value", "Size", "Headers"), 0
     ) {
         override fun isCellEditable(row: Int, column: Int) = false
+        override fun getColumnClass(columnIndex: Int): Class<*> = when (columnIndex) {
+            0 -> Long::class.javaObjectType
+            1, 5, 6 -> Int::class.javaObjectType
+            else -> String::class.java
+        }
     }
     private val messageTable = JBTable(messageTableModel).apply {
         setSelectionMode(ListSelectionModel.SINGLE_SELECTION)
         autoResizeMode = JTable.AUTO_RESIZE_SUBSEQUENT_COLUMNS
-        columnModel.getColumn(0).apply { preferredWidth = 65; maxWidth = 100 }
-        columnModel.getColumn(1).apply { preferredWidth = 45; maxWidth = 70 }
-        columnModel.getColumn(2).apply { preferredWidth = 175; minWidth = 150 }
-        columnModel.getColumn(3).apply { preferredWidth = 130; minWidth = 80 }
-        columnModel.getColumn(4).apply { preferredWidth = 480; minWidth = 200 }
-        columnModel.getColumn(5).apply { preferredWidth = 70; maxWidth = 100 }
-        columnModel.getColumn(6).apply { preferredWidth = 65; maxWidth = 90 }
+        autoCreateRowSorter = true
+        rowHeight = JBUI.scale(22)
+        emptyText.text = "No messages"
+        emptyText.appendSecondaryText("Pick a topic and press Consume", SimpleTextAttributes.GRAYED_ATTRIBUTES, null)
+
+        val cm = columnModel
+        cm.getColumn(0).apply {
+            preferredWidth = JBUI.scale(70); minWidth = JBUI.scale(50)
+            cellRenderer =
+                CellRenderer(SwingConstants.RIGHT) { v -> v.toString() to SimpleTextAttributes.REGULAR_ATTRIBUTES }
+        }
+        cm.getColumn(1).apply {
+            preferredWidth = JBUI.scale(40); minWidth = JBUI.scale(34); maxWidth = JBUI.scale(70)
+            cellRenderer =
+                CellRenderer(SwingConstants.CENTER) { v -> v.toString() to SimpleTextAttributes.GRAYED_ATTRIBUTES }
+        }
+        cm.getColumn(2).apply {
+            preferredWidth = JBUI.scale(160); minWidth = JBUI.scale(110)
+            cellRenderer = CellRenderer.gray()
+        }
+        cm.getColumn(3).apply {
+            preferredWidth = JBUI.scale(140); minWidth = JBUI.scale(60)
+            cellRenderer = CellRenderer.nullable()
+        }
+        cm.getColumn(4).apply {
+            preferredWidth = JBUI.scale(420); minWidth = JBUI.scale(100)
+            cellRenderer = CellRenderer { v -> v?.toString().orEmpty() to SimpleTextAttributes.REGULAR_ATTRIBUTES }
+        }
+        cm.getColumn(5).apply {
+            preferredWidth = JBUI.scale(64); minWidth = JBUI.scale(50); maxWidth = JBUI.scale(100)
+            cellRenderer = CellRenderer.bytes()
+        }
+        cm.getColumn(6).apply {
+            preferredWidth = JBUI.scale(60); minWidth = JBUI.scale(40); maxWidth = JBUI.scale(80)
+            cellRenderer = CellRenderer(SwingConstants.CENTER) { v ->
+                val n = (v as? Number)?.toInt() ?: 0
+                (if (n == 0) "-" else n.toString()) to SimpleTextAttributes.GRAYED_ATTRIBUTES
+            }
+        }
     }
 
-    private val jsonArea = JBTextArea().apply {
-        isEditable = false
-        font = Font(Font.MONOSPACED, Font.PLAIN, 12)
-        lineWrap = false
-    }
-    private val rawUtf8Area = JBTextArea().apply {
-        isEditable = false
-        font = Font(Font.MONOSPACED, Font.PLAIN, 12)
-    }
-    private val hexArea = JBTextArea().apply {
-        isEditable = false
-        font = Font(Font.MONOSPACED, Font.PLAIN, 12)
-    }
-    private val keyArea = JBTextArea(3, 40).apply {
-        isEditable = false
-        font = Font(Font.MONOSPACED, Font.PLAIN, 12)
-    }
-    private val headersTableModel = object : DefaultTableModel(arrayOf("Header Key", "Value (UTF-8)", "Hex"), 0) {
+    // ---- Detail pane ----
+    private val metaPanel =
+        JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(14), JBUI.scale(2))).apply { isOpaque = false }
+    private val decodedView = CodeView(project, editable = false, extension = "json")
+    private val keyView = CodeView(project, editable = false, extension = "txt", lineNumbers = false)
+    private val rawView = CodeView(project, editable = false, extension = "txt", lineNumbers = false)
+    private val hexView = CodeView(project, editable = false, extension = "txt", lineNumbers = false)
+    private val wrapCheck = JBCheckBox("Wrap lines", false)
+
+    private val headersTableModel = object : DefaultTableModel(arrayOf("Header", "Value (UTF-8)", "Hex"), 0) {
         override fun isCellEditable(row: Int, column: Int) = false
     }
-    private val headersTable = JBTable(headersTableModel)
+    private val headersTable = JBTable(headersTableModel).apply {
+        rowHeight = JBUI.scale(22)
+        emptyText.text = "No headers"
+    }
+    private val protoTree = Tree(DefaultTreeModel(DefaultMutableTreeNode("Select a message to inspect")))
+    private val viewCards = java.awt.CardLayout()
+    private val viewHost = JPanel(viewCards)
+    private val viewButtons = linkedMapOf<String, JToggleButton>()
+    private val copyValueLink = UiKit.link("Copy value") { copyValue() }
+    private val copyKeyLink = UiKit.link("Copy key") { copyKey() }
+    private val replayLink = UiKit.link("Replay in Producer") { replaySelectedMessage() }
+    private val popOutLink = UiKit.link("Pop out") { popOutSelected() }
 
-    private val protoTreeRoot = DefaultMutableTreeNode("Select a message to inspect")
-    private val protoTree = Tree(DefaultTreeModel(protoTreeRoot))
-
-    private var selectedRecord: KafkaMessageRecord? = null
-    private var selectedDecoded: DecodedPayload? = null
+    private lateinit var splitter: JBSplitter
 
     init {
         refreshProtoTypesCombo()
         buildLayout()
         wireListeners()
+        updateParamField()
+        showNothingSelected()
     }
+
+    // ------------------------------------------------------------------ layout
 
     private fun buildLayout() {
-        val topLeft = JPanel(FlowLayout(FlowLayout.LEFT, 5, 2)).apply {
-            add(topicCombo.apply {
-                preferredSize = java.awt.Dimension(210, 26); setToolTipText(HtmlChunk.text("Topic"))
-            })
-            add(JBLabel("Part:").apply { foreground = com.intellij.ui.JBColor.GRAY })
-            add(partitionCombo)
-            add(modeCombo)
-            add(paramField)
-            add(liveTailCheck)
-        }
-        val topRight = JPanel(FlowLayout(FlowLayout.RIGHT, 5, 2)).apply {
-            add(consumeButton.apply { font = font.deriveFont(Font.BOLD) })
+        val gap = JBUI.scale(10)
+
+        val buttons = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+            isOpaque = false
+            add(consumeButton)
             add(clearButton)
         }
-        val topRow = JPanel(BorderLayout()).apply {
-            add(topLeft, BorderLayout.CENTER)
-            add(topRight, BorderLayout.EAST)
+
+        // One wrapping bar: when the tool window is narrow, groups drop to the next row instead of being clipped.
+        val queryBar = JPanel(WrapLayout(FlowLayout.LEFT, gap, JBUI.scale(4))).apply {
+            border = UiKit.compound(UiKit.bottomBorder(), JBUI.Borders.empty(2, 4))
+            add(UiKit.labeled("Topic", topicCombo))
+            add(UiKit.labeled("Partition", partitionCombo))
+            add(UiKit.labeled("From", modeCombo))
+            add(paramPanel)
+            add(liveTailCheck)
+            add(buttons)
         }
 
-        val protoLeft = JPanel(FlowLayout(FlowLayout.LEFT, 5, 2)).apply {
+        val tableBar = JPanel(WrapLayout(FlowLayout.LEFT, gap, JBUI.scale(2))).apply {
+            border = JBUI.Borders.empty(0, 4)
             add(filterField)
-            add(JBLabel("Schema:").apply { foreground = com.intellij.ui.JBColor.GRAY })
-            add(protoTypeCombo.apply { preferredSize = java.awt.Dimension(230, 26) })
+            add(countLabel)
+            add(UiKit.labeled("Decode as", protoTypeCombo))
             add(stripConfluentCheck)
+            add(autoScrollCheck)
+            add(layoutLink)
+            add(statusLabel)
         }
-        val protoRow = JPanel(BorderLayout()).apply {
-            add(protoLeft, BorderLayout.CENTER)
-            add(statusLabel.apply { border = JBUI.Borders.empty(0, 6) }, BorderLayout.EAST)
-        }
-
-        val toolbarPanel = JPanel(BorderLayout()).apply {
-            border = BorderFactory.createCompoundBorder(
-                BorderFactory.createMatteBorder(0, 0, 1, 0, com.intellij.ui.JBColor.border()),
-                JBUI.Borders.empty(3, 6)
-            )
-            add(topRow, BorderLayout.NORTH)
-            add(protoRow, BorderLayout.SOUTH)
+        val tablePanel = JPanel(BorderLayout()).apply {
+            add(tableBar, BorderLayout.NORTH)
+            add(JBScrollPane(messageTable).apply { border = UiKit.topBorder() }, BorderLayout.CENTER)
         }
 
-        val detailTabs = JBTabbedPane().apply {
-            val copyBtn = JButton("Copy JSON").apply {
-                addActionListener {
-                    @Suppress("UsePropertyAccessSyntax")
-                    CopyPasteManager.getInstance().setContents(StringSelection(jsonArea.text))
-                }
-            }
-            val replayBtn = JButton("Replay in Producer ->").apply {
-                addActionListener { replaySelectedMessage() }
-            }
-            val jsonBar = JPanel(BorderLayout(8, 0)).apply {
-                border = JBUI.Borders.empty(2, 4)
-                decoderBadgeLabel.minimumSize = java.awt.Dimension(0, 20)
-                add(decoderBadgeLabel, BorderLayout.CENTER)
-                add(JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply {
-                    add(copyBtn)
-                    add(replayBtn)
-                }, BorderLayout.EAST)
-            }
-            val jsonPanel = JPanel(BorderLayout()).apply {
-                add(jsonBar, BorderLayout.NORTH)
-                add(JBScrollPane(jsonArea), BorderLayout.CENTER)
-            }
-
-            val keyAndHeadersPanel = JPanel(BorderLayout(0, 6)).apply {
-                border = JBUI.Borders.empty(4)
-                add(JPanel(BorderLayout()).apply {
-                    border = BorderFactory.createTitledBorder("Message Key")
-                    add(JBScrollPane(keyArea), BorderLayout.CENTER)
-                }, BorderLayout.NORTH)
-                add(JPanel(BorderLayout()).apply {
-                    border = BorderFactory.createTitledBorder("Headers")
-                    add(JBScrollPane(headersTable), BorderLayout.CENTER)
-                }, BorderLayout.CENTER)
-            }
-
-            addTab("Decoded", jsonPanel)
-            addTab("Tree", JBScrollPane(protoTree))
-            addTab("Headers & Key", keyAndHeadersPanel)
-            addTab("Raw", JBScrollPane(rawUtf8Area))
-            addTab("Hex", JBScrollPane(hexArea))
-        }
-
-        val tableScroll = JBScrollPane(messageTable).apply {
-            minimumSize = java.awt.Dimension(0, 80)
-            preferredSize = java.awt.Dimension(0, 200)
-        }
-        detailTabs.apply {
-            minimumSize = java.awt.Dimension(0, 80)
-            preferredSize = java.awt.Dimension(0, 200)
-        }
-
-        val splitter = JBSplitter(true, 0.48f).apply {
+        val keyAndHeaders = JBSplitter(true, 0.35f).apply {
             setHonorComponentsMinimumSize(false)
-            firstComponent = tableScroll
-            secondComponent = detailTabs
+            firstComponent = JPanel(BorderLayout()).apply {
+                add(UiKit.sectionTitle("Key"), BorderLayout.NORTH)
+                add(keyView, BorderLayout.CENTER)
+            }
+            secondComponent = JPanel(BorderLayout()).apply {
+                add(UiKit.sectionTitle("Headers"), BorderLayout.NORTH)
+                add(JBScrollPane(headersTable).apply { border = UiKit.topBorder() }, BorderLayout.CENTER)
+            }
         }
 
-        add(toolbarPanel, BorderLayout.NORTH)
+        // Detail pane: one compact row of view switches + actions, one row of metadata, then the content fills the rest.
+        val views = listOf(
+            Triple("decoded", "Decoded", decodedView as JComponent),
+            Triple("tree", "Tree", JBScrollPane(protoTree) as JComponent),
+            Triple(VIEW_KEY, "Key & Headers", keyAndHeaders as JComponent),
+            Triple("raw", "Raw", rawView as JComponent),
+            Triple("hex", "Hex", hexView as JComponent)
+        )
+        val viewGroup = ButtonGroup()
+        val switcher = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(2), 0)).apply { isOpaque = false }
+        views.forEach { (id, title, comp) ->
+            viewHost.add(comp, id)
+            val btn = JToggleButton(title).apply {
+                isFocusable = false
+                addActionListener { viewCards.show(viewHost, id) }
+            }
+            viewButtons[id] = btn
+            viewGroup.add(btn)
+            switcher.add(btn)
+        }
+        viewButtons["decoded"]?.isSelected = true
+
+        val actions = JPanel(FlowLayout(FlowLayout.LEFT, gap, 0)).apply {
+            isOpaque = false
+            add(copyValueLink)
+            add(copyKeyLink)
+            add(replayLink)
+            add(popOutLink)
+            add(wrapCheck)
+        }
+        val viewBar = JPanel(WrapLayout(FlowLayout.LEFT, gap, JBUI.scale(3))).apply {
+            isOpaque = false
+            add(switcher)
+            add(actions)
+        }
+        val detailHeader = JPanel(BorderLayout()).apply {
+            border = UiKit.compound(UiKit.bottomBorder(), JBUI.Borders.empty(2, 4))
+            add(viewBar, BorderLayout.NORTH)
+            add(metaPanel, BorderLayout.CENTER)
+        }
+        val detailPanel = JPanel(BorderLayout()).apply {
+            add(detailHeader, BorderLayout.NORTH)
+            add(viewHost, BorderLayout.CENTER)
+        }
+
+        splitter = JBSplitter(false, 0.5f).apply {
+            setHonorComponentsMinimumSize(false)
+            firstComponent = tablePanel
+            secondComponent = detailPanel
+        }
+
+        add(queryBar, BorderLayout.NORTH)
         add(splitter, BorderLayout.CENTER)
     }
+
+    private fun toggleDetailPosition() {
+        detailAtBottom = !detailAtBottom
+        splitter.orientation = detailAtBottom
+        splitter.proportion = if (detailAtBottom) 0.45f else 0.5f
+        layoutLink.text = if (detailAtBottom) "Detail: bottom" else "Detail: right"
+    }
+
+    private fun modeLabel(mode: ConsumeMode): String = when (mode) {
+        ConsumeMode.LAST_N -> "Last N messages"
+        ConsumeMode.EARLIEST -> "Earliest"
+        ConsumeMode.LATEST -> "Latest (new only)"
+        ConsumeMode.FROM_OFFSET -> "Offset"
+        ConsumeMode.FROM_TIMESTAMP -> "Timestamp"
+    }
+
+    // ------------------------------------------------------------------ listeners
 
     private fun wireListeners() {
         consumeButton.addActionListener {
             if (stopSignal.get()) startConsume() else stopConsume()
         }
         clearButton.addActionListener {
-            allRecords.clear()
-            filteredRecords.clear()
-            decodedCache.clear()
-            messageTableModel.rowCount = 0
-            clearDetail()
-            statusLabel.text = "Cleared."
+            resetData()
+            setStatus("Cleared.")
         }
-        modeCombo.addActionListener {
-            when (modeCombo.selectedItem as ConsumeMode) {
-                ConsumeMode.LAST_N -> {
-                    paramField.isEnabled = true
-                    paramField.text = "100"
-                    paramField.setToolTipText(HtmlChunk.text("Number of latest messages"))
-                }
-
-                ConsumeMode.FROM_OFFSET -> {
-                    paramField.isEnabled = true
-                    paramField.text = "0"
-                    paramField.setToolTipText(HtmlChunk.text("Start offset"))
-                }
-
-                ConsumeMode.FROM_TIMESTAMP -> {
-                    paramField.isEnabled = true
-                    paramField.text = (System.currentTimeMillis() - 3600_000L).toString()
-                    paramField.setToolTipText(HtmlChunk.text("Epoch milliseconds"))
-                }
-
-                else -> paramField.isEnabled = false
-            }
-        }
-        topicCombo.addActionListener {
-            applyTopicMapping()
-        }
-        protoTypeCombo.addActionListener {
-            redecodeVisibleMessages()
-        }
-        stripConfluentCheck.addActionListener {
-            redecodeVisibleMessages()
+        modeCombo.addActionListener { updateParamField() }
+        topicCombo.addActionListener { applyTopicMapping() }
+        protoTypeCombo.addActionListener { redecodeVisibleMessages() }
+        stripConfluentCheck.addActionListener { redecodeVisibleMessages() }
+        wrapCheck.addActionListener {
+            listOf(decodedView, keyView, rawView, hexView).forEach { it.setSoftWrap(wrapCheck.isSelected) }
         }
         filterField.document.addDocumentListener(object : DocumentListener {
             override fun insertUpdate(e: DocumentEvent?) = applyFilter()
             override fun removeUpdate(e: DocumentEvent?) = applyFilter()
             override fun changedUpdate(e: DocumentEvent?) = applyFilter()
         })
+
         messageTable.selectionModel.addListSelectionListener { e ->
-            if (!e.valueIsAdjusting) {
-                val row = messageTable.selectedRow
-                if (row in filteredRecords.indices) {
-                    showRecordDetail(filteredRecords[row])
-                }
+            if (e.valueIsAdjusting) return@addListSelectionListener
+            val viewRow = messageTable.selectedRow
+            if (viewRow < 0) return@addListSelectionListener
+            val modelRow = messageTable.convertRowIndexToModel(viewRow)
+            filteredIdx.getOrNull(modelRow)?.let { showRecordDetail(it) }
+        }
+        messageTable.addMouseListener(object : MouseAdapter() {
+            override fun mouseClicked(e: MouseEvent) {
+                if (e.clickCount == 2 && SwingUtilities.isLeftMouseButton(e)) popOutSelected()
             }
+        })
+        UiKit.installPopup(
+            messageTable,
+            onBeforeShow = { e ->
+                val r = messageTable.rowAtPoint(e.point)
+                if (r >= 0) messageTable.setRowSelectionInterval(r, r)
+            }
+        ) {
+            if (selectedIdx == null) emptyList()
+            else listOf(
+                "Copy value" to { copyValue() },
+                "Copy key" to { copyKey() },
+                "Copy offset" to { copyText(allRecords[selectedIdx!!].offset.toString()) },
+                null,
+                "Replay in Producer" to { replaySelectedMessage() },
+                "Pop out" to { popOutSelected() }
+            )
         }
     }
+
+    private fun updateParamField() {
+        when (modeCombo.selectedItem as ConsumeMode) {
+            ConsumeMode.LAST_N -> {
+                paramPanel.isVisible = true
+                paramLabel.text = "Count"
+                paramField.text = settings.state.defaultConsumeLimit.toString()
+                paramField.setToolTipText(HtmlChunk.text("Number of latest messages (max 5000)"))
+            }
+
+            ConsumeMode.FROM_OFFSET -> {
+                paramPanel.isVisible = true
+                paramLabel.text = "Offset"
+                paramField.text = "0"
+                paramField.setToolTipText(HtmlChunk.text("Start offset"))
+            }
+
+            ConsumeMode.FROM_TIMESTAMP -> {
+                paramPanel.isVisible = true
+                paramLabel.text = "Epoch ms"
+                paramField.text = (System.currentTimeMillis() - 3600_000L).toString()
+                paramField.setToolTipText(HtmlChunk.text("Start timestamp in epoch milliseconds (default: 1 hour ago)"))
+            }
+
+            else -> paramPanel.isVisible = false
+        }
+        (paramPanel.parent as? JPanel)?.apply { revalidate(); repaint() }
+    }
+
+    // ------------------------------------------------------------------ public API (used by the main panel)
 
     fun setClusterAndTopics(cluster: ClusterConfig?, topics: List<TopicInfo>) {
         currentCluster = cluster
@@ -310,12 +428,20 @@ class ConsumerPanel(
     fun refreshProtoTypesCombo() {
         val prev = protoTypeCombo.selectedItem?.toString()
         protoTypeCombo.removeAllItems()
-        protoTypeCombo.addItem("<Auto / Schemaless>")
+        protoTypeCombo.addItem(AUTO_SCHEMA)
         protoRegistry.getAvailableMessageTypes().forEach { protoTypeCombo.addItem(it) }
         if (prev != null) {
             protoTypeCombo.selectedItem = prev
         }
     }
+
+    fun stopConsume() {
+        stopSignal.set(true)
+        setRunning(false)
+        setStatus("Stopped (${allRecords.size} messages).")
+    }
+
+    // ------------------------------------------------------------------ consume
 
     private fun applyTopicMapping() {
         val topic = topicCombo.selectedItem?.toString()?.trim() ?: return
@@ -328,18 +454,29 @@ class ConsumerPanel(
 
     private fun selectedProtoType(): String? {
         val sel = protoTypeCombo.selectedItem?.toString()
-        return if (sel.isNullOrBlank() || sel == "<Auto / Schemaless>") null else sel
+        return if (sel.isNullOrBlank() || sel == AUTO_SCHEMA) null else sel
+    }
+
+    private fun setRunning(running: Boolean) {
+        consumeButton.text = if (running) "Stop" else "Consume"
+        consumeButton.icon = if (running) AllIcons.Actions.Suspend else AllIcons.Actions.Execute
+    }
+
+    private fun setStatus(text: String, error: Boolean = false) {
+        statusLabel.foreground = if (error) UiKit.ERROR_COLOR else JBColor.GRAY
+        statusLabel.text = text
+        statusLabel.setToolTipText(HtmlChunk.text(text))
     }
 
     private fun startConsume() {
         val cluster = currentCluster
         if (cluster == null) {
-            statusLabel.text = "No cluster selected."
+            setStatus("No cluster selected.", error = true)
             return
         }
         val topic = topicCombo.selectedItem?.toString()?.trim()
         if (topic.isNullOrBlank()) {
-            statusLabel.text = "Select a topic first."
+            setStatus("Select a topic first.", error = true)
             return
         }
 
@@ -359,128 +496,187 @@ class ConsumerPanel(
             liveTail = liveTailCheck.isSelected
         )
 
-        allRecords.clear()
-        filteredRecords.clear()
-        decodedCache.clear()
-        messageTableModel.rowCount = 0
-        clearDetail()
+        resetData()
 
         stopSignal.set(false)
-        consumeButton.text = "Stop"
-        statusLabel.text = if (request.liveTail) "Live tailing $topic..." else "Consuming $topic..."
+        setRunning(true)
+        setStatus(if (request.liveTail) "Live tailing $topic..." else "Consuming $topic...")
 
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
                 KafkaClientService.consumeMessages(request, stopSignal) { batch ->
-                    SwingUtilities.invokeLater {
-                        appendRecords(batch)
-                    }
+                    SwingUtilities.invokeLater { appendRecords(batch) }
                 }
                 SwingUtilities.invokeLater {
                     stopSignal.set(true)
-                    consumeButton.text = "Consume"
-                    statusLabel.text = "Done (${allRecords.size} messages)."
+                    setRunning(false)
+                    setStatus("Done (${allRecords.size} messages).")
                 }
             } catch (e: Exception) {
                 SwingUtilities.invokeLater {
                     stopSignal.set(true)
-                    consumeButton.text = "Consume"
-                    statusLabel.text = "Error: ${e.cause?.message ?: e.message}"
+                    setRunning(false)
+                    setStatus("Error: ${e.cause?.message ?: e.message}", error = true)
                 }
             }
         }
     }
 
-    fun stopConsume() {
-        stopSignal.set(true)
-        consumeButton.text = "Consume"
-        statusLabel.text = "Stopped (${allRecords.size} messages)."
+    // ------------------------------------------------------------------ data
+
+    private fun resetData() {
+        allRecords.clear()
+        decodedList.clear()
+        previews.clear()
+        filteredIdx.clear()
+        selectedIdx = null
+        messageTableModel.rowCount = 0
+        updateCount()
+        showNothingSelected()
     }
 
+    private fun previewOf(decoded: DecodedPayload): String =
+        decoded.prettyJson.replace(WHITESPACE, " ").trim().take(200)
+
+    private fun matches(query: String, rec: KafkaMessageRecord, preview: String): Boolean {
+        return query.isEmpty() || (rec.keyAsUtf8() ?: "").lowercase().contains(query) ||
+                preview.lowercase().contains(query) ||
+                rec.offset.toString().contains(query) ||
+                rec.headers.any { it.key.lowercase().contains(query) || it.valueAsUtf8().lowercase().contains(query) }
+    }
+
+    private fun addRow(idx: Int) {
+        val rec = allRecords[idx]
+        filteredIdx.add(idx)
+        messageTableModel.addRow(
+            arrayOf<Any?>(
+                rec.offset,
+                rec.partition,
+                timeFormatter.format(Instant.ofEpochMilli(rec.timestamp)),
+                rec.keyAsUtf8().orEmpty(),
+                previews[idx],
+                rec.valueBytes?.size ?: 0,
+                rec.headers.size
+            )
+        )
+    }
+
+    /** Incremental: only new rows are added, so live tail does not rebuild the whole table on every batch. */
     private fun appendRecords(batch: List<KafkaMessageRecord>) {
         val protoType = selectedProtoType()
         val strip = stripConfluentCheck.isSelected
+        val query = filterField.text.trim().lowercase()
         for (rec in batch) {
-            val idx = allRecords.size
+            val decoded = protoRegistry.decode(rec.valueBytes, protoType, strip)
             allRecords.add(rec)
-            decodedCache[idx] = protoRegistry.decode(rec.valueBytes, protoType, strip)
+            decodedList.add(decoded)
+            previews.add(previewOf(decoded))
+            val idx = allRecords.size - 1
+            if (matches(query, rec, previews[idx])) addRow(idx)
         }
-        applyFilter()
-        statusLabel.text = "Loaded ${allRecords.size} messages..."
+        updateCount()
+        setStatus(if (stopSignal.get()) "Loaded ${allRecords.size} messages." else "Receiving... ${allRecords.size} messages")
+        if (liveTailCheck.isSelected && autoScrollCheck.isSelected && messageTable.rowCount > 0) {
+            val last = messageTable.rowCount - 1
+            messageTable.scrollRectToVisible(messageTable.getCellRect(last, 0, true))
+        }
     }
 
     private fun redecodeVisibleMessages() {
         val protoType = selectedProtoType()
         val strip = stripConfluentCheck.isSelected
-        decodedCache.clear()
-        allRecords.forEachIndexed { idx, rec ->
-            decodedCache[idx] = protoRegistry.decode(rec.valueBytes, protoType, strip)
+        decodedList.clear()
+        previews.clear()
+        allRecords.forEach { rec ->
+            val d = protoRegistry.decode(rec.valueBytes, protoType, strip)
+            decodedList.add(d)
+            previews.add(previewOf(d))
         }
         applyFilter()
-        selectedRecord?.let { showRecordDetail(it) }
+        selectedIdx?.let { showRecordDetail(it) }
     }
 
     private fun applyFilter() {
         val query = filterField.text.trim().lowercase()
-        filteredRecords.clear()
+        val keepSelected = selectedIdx
+        filteredIdx.clear()
         messageTableModel.rowCount = 0
-
-        allRecords.forEachIndexed { idx, rec ->
-            val decoded = decodedCache[idx]
-            val keyStr = rec.keyAsUtf8() ?: ""
-            val preview = (decoded?.prettyJson ?: "").replace("\n", " ").replace(Regex("\\s+"), " ")
-            val matches = query.isEmpty() ||
-                    keyStr.lowercase().contains(query) ||
-                    preview.lowercase().contains(query) ||
-                    rec.offset.toString().contains(query) ||
-                    rec.headers.any {
-                        it.key.lowercase().contains(query) || it.valueAsUtf8().lowercase().contains(query)
-                    }
-
-            if (matches) {
-                filteredRecords.add(rec)
-                messageTableModel.addRow(
-                    arrayOf(
-                        rec.offset,
-                        rec.partition,
-                        timeFormatter.format(Instant.ofEpochMilli(rec.timestamp)),
-                        keyStr.ifEmpty { "<null>" },
-                        preview.take(140),
-                        "${rec.valueBytes?.size ?: 0} B",
-                        rec.headers.size
-                    )
-                )
+        for (idx in allRecords.indices) {
+            if (matches(query, allRecords[idx], previews[idx])) addRow(idx)
+        }
+        updateCount()
+        if (keepSelected != null) {
+            val modelRow = filteredIdx.indexOf(keepSelected)
+            if (modelRow >= 0) {
+                val viewRow = messageTable.convertRowIndexToView(modelRow)
+                if (viewRow >= 0) messageTable.setRowSelectionInterval(viewRow, viewRow)
             }
         }
     }
 
-    private fun showRecordDetail(rec: KafkaMessageRecord) {
-        selectedRecord = rec
-        val decoded = protoRegistry.decode(
-            rec.valueBytes,
-            selectedProtoType(),
-            stripConfluentCheck.isSelected
+    private fun updateCount() {
+        countLabel.text = if (filteredIdx.size == allRecords.size) {
+            "${allRecords.size} messages"
+        } else {
+            "${filteredIdx.size} of ${allRecords.size} messages"
+        }
+    }
+
+    // ------------------------------------------------------------------ detail
+
+    private fun showNothingSelected() {
+        selectedIdx = null
+        metaPanel.removeAll()
+        metaPanel.add(UiKit.chip("", "Select a message to inspect", SimpleTextAttributes.GRAYED_ATTRIBUTES))
+        metaPanel.revalidate()
+        metaPanel.repaint()
+        decodedView.text = ""
+        rawView.text = ""
+        hexView.text = ""
+        keyView.text = ""
+        headersTableModel.rowCount = 0
+        viewButtons[VIEW_KEY]?.text = "Key & Headers"
+        protoTree.model = DefaultTreeModel(DefaultMutableTreeNode("Select a message to inspect"))
+        listOf(copyValueLink, copyKeyLink, replayLink, popOutLink).forEach { it.isEnabled = false }
+    }
+
+    private fun showRecordDetail(idx: Int) {
+        val rec = allRecords.getOrNull(idx) ?: return
+        val decoded = decodedList.getOrNull(idx) ?: return
+        selectedIdx = idx
+
+        // Metadata: every fact is visible at once and wraps if the pane is narrow.
+        metaPanel.removeAll()
+        metaPanel.add(UiKit.chip("Partition", rec.partition.toString()))
+        metaPanel.add(UiKit.chip("Offset", rec.offset.toString()))
+        metaPanel.add(UiKit.chip("Time", timeFormatter.format(Instant.ofEpochMilli(rec.timestamp))))
+        metaPanel.add(UiKit.chip("Size", UiKit.formatBytes(rec.valueBytes?.size ?: 0)))
+        metaPanel.add(UiKit.chip("Headers", rec.headers.size.toString()))
+        val key = rec.keyAsUtf8()
+        metaPanel.add(
+            if (key == null) UiKit.chip("Key", "<null>", UiKit.ITALIC_GRAY_ATTRS)
+            else UiKit.chip("Key", if (key.length > 60) key.take(60) + "..." else key).also {
+                it.setToolTipText(HtmlChunk.text(key))
+            }
         )
-        selectedDecoded = decoded
+        val decoderAttrs = if (decoded.errorNote != null) UiKit.WARN_ATTRS else UiKit.OK_ATTRS
+        metaPanel.add(UiKit.chip("Decoder", decoded.decoderUsed, decoderAttrs))
+        decoded.errorNote?.let { metaPanel.add(UiKit.chip("Note", it, UiKit.WARN_ATTRS)) }
+        metaPanel.revalidate()
+        metaPanel.repaint()
 
-        val note = if (decoded.errorNote != null) " | ${decoded.errorNote}" else ""
-        val badgeText = "Decoder: ${decoded.decoderUsed}$note"
-        decoderBadgeLabel.text = badgeText
-        decoderBadgeLabel.setToolTipText(HtmlChunk.text(badgeText))
+        decodedView.text = decoded.prettyJson
+        rawView.text = decoded.rawUtf8
+        hexView.text = decoded.hexDump
+        keyView.text = key ?: "<null>"
 
-        jsonArea.text = decoded.prettyJson
-        jsonArea.caretPosition = 0
-        rawUtf8Area.text = decoded.rawUtf8
-        rawUtf8Area.caretPosition = 0
-        hexArea.text = decoded.hexDump
-        hexArea.caretPosition = 0
-
-        keyArea.text = rec.keyAsUtf8() ?: "<null>"
         headersTableModel.rowCount = 0
         rec.headers.forEach { h ->
             val hex = h.value?.joinToString(" ") { String.format("%02X", it.toInt() and 0xFF) } ?: "<null>"
             headersTableModel.addRow(arrayOf(h.key, h.valueAsUtf8(), hex))
         }
+        viewButtons[VIEW_KEY]?.text =
+            if (rec.headers.isEmpty()) "Key & Headers" else "Key & Headers (${rec.headers.size})"
 
         val rootNode = if (decoded.treeRoot != null) {
             toSwingTreeNode(decoded.treeRoot)
@@ -491,38 +687,56 @@ class ConsumerPanel(
         for (i in 0 until minOf(protoTree.rowCount, 12)) {
             protoTree.expandRow(i)
         }
+
+        copyValueLink.isEnabled = true
+        copyKeyLink.isEnabled = key != null
+        replayLink.isEnabled = true
+        popOutLink.isEnabled = true
     }
 
     private fun toSwingTreeNode(node: ProtoTreeNode): DefaultMutableTreeNode {
         val swingNode = DefaultMutableTreeNode(node.toString())
-        node.children.forEach { child ->
-            swingNode.add(toSwingTreeNode(child))
-        }
+        node.children.forEach { child -> swingNode.add(toSwingTreeNode(child)) }
         return swingNode
     }
 
-    private fun clearDetail() {
-        selectedRecord = null
-        selectedDecoded = null
-        decoderBadgeLabel.text = "Decoder: -"
-        jsonArea.text = ""
-        rawUtf8Area.text = ""
-        hexArea.text = ""
-        keyArea.text = ""
-        headersTableModel.rowCount = 0
-        protoTree.model = DefaultTreeModel(DefaultMutableTreeNode("Select a message to inspect"))
+    // ------------------------------------------------------------------ actions on the selected message
+
+    private fun copyText(text: String) {
+        @Suppress("UsePropertyAccessSyntax")
+        CopyPasteManager.getInstance().setContents(StringSelection(text))
+    }
+
+    private fun copyValue() {
+        val idx = selectedIdx ?: return
+        copyText(decodedList[idx].prettyJson)
+    }
+
+    private fun copyKey() {
+        val idx = selectedIdx ?: return
+        copyText(allRecords[idx].keyAsUtf8().orEmpty())
+    }
+
+    private fun popOutSelected() {
+        val idx = selectedIdx ?: return
+        val rec = allRecords[idx]
+        MessageViewerDialog(
+            project,
+            "${rec.topic} [${rec.partition}] @ ${rec.offset}",
+            decodedList[idx].prettyJson
+        ).show()
     }
 
     private fun replaySelectedMessage() {
-        val rec = selectedRecord ?: return
-        val decoded = selectedDecoded
-        val payloadText = decoded?.prettyJson ?: rec.valueBytes?.toString(Charsets.UTF_8) ?: ""
-        onReplayRequested(
-            rec.topic,
-            rec.keyAsUtf8(),
-            payloadText,
-            rec.headers,
-            selectedProtoType()
-        )
+        val idx = selectedIdx ?: return
+        val rec = allRecords[idx]
+        val payloadText = decodedList[idx].prettyJson.ifEmpty { rec.valueBytes?.toString(Charsets.UTF_8) ?: "" }
+        onReplayRequested(rec.topic, rec.keyAsUtf8(), payloadText, rec.headers, selectedProtoType())
+    }
+
+    private companion object {
+        const val AUTO_SCHEMA = "<Auto / Schemaless>"
+        const val VIEW_KEY = "key"
+        val WHITESPACE = Regex("\\s+")
     }
 }

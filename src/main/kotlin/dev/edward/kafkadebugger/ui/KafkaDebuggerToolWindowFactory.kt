@@ -2,8 +2,13 @@ package dev.edward.kafkadebugger.ui
 
 import com.intellij.icons.AllIcons
 import com.intellij.ide.setToolTipText
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.project.DumbAwareAction
+import com.intellij.openapi.project.DumbAwareToggleAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.Messages
@@ -13,8 +18,13 @@ import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
+import com.intellij.ui.SimpleColoredComponent
 import com.intellij.ui.SimpleTextAttributes
-import com.intellij.ui.components.*
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBList
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTabbedPane
+import com.intellij.ui.components.JBTextField
 import com.intellij.ui.content.ContentFactory
 import com.intellij.util.ui.JBUI
 import dev.edward.kafkadebugger.kafka.KafkaClientService
@@ -23,11 +33,22 @@ import dev.edward.kafkadebugger.model.TopicInfo
 import dev.edward.kafkadebugger.proto.ProtoRegistryService
 import dev.edward.kafkadebugger.state.KafkaDebuggerSettingsState
 import java.awt.BorderLayout
+import java.awt.Component
 import java.awt.Dimension
 import java.awt.FlowLayout
+import java.awt.Font
+import java.awt.GridLayout
+import java.awt.datatransfer.StringSelection
+import java.awt.event.ActionListener
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
-import javax.swing.*
+import javax.swing.DefaultListModel
+import javax.swing.Icon
+import javax.swing.JList
+import javax.swing.JPanel
+import javax.swing.ListCellRenderer
+import javax.swing.ListSelectionModel
+import javax.swing.SwingUtilities
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
 
@@ -42,6 +63,67 @@ class KafkaDebuggerToolWindowFactory : ToolWindowFactory, DumbAware {
     }
 }
 
+/** Toolbar action whose enabled state is evaluated lazily (e.g. "disabled while connecting"). */
+private class ToolbarAction(
+    text: String,
+    icon: Icon,
+    private val enabled: () -> Boolean = { true },
+    private val onClick: () -> Unit
+) : DumbAwareAction(text, text, icon) {
+    override fun actionPerformed(e: AnActionEvent) = onClick()
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabled = enabled()
+    }
+
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+}
+
+/** Two-line topic row: name (+ badges) on top, partitions / messages / RF underneath. Nothing is truncated to make room. */
+private class TopicCellRenderer : JPanel(BorderLayout()), ListCellRenderer<TopicInfo> {
+    private val title = SimpleColoredComponent().apply { isOpaque = false }
+    private val subtitle = SimpleColoredComponent().apply { isOpaque = false }
+
+    init {
+        isOpaque = true
+        border = JBUI.Borders.empty(3, 8)
+        add(JPanel(GridLayout(2, 1, 0, 0)).apply {
+            isOpaque = false
+            add(title)
+            add(subtitle)
+        }, BorderLayout.CENTER)
+    }
+
+    override fun getListCellRendererComponent(
+        list: JList<out TopicInfo>,
+        value: TopicInfo?,
+        index: Int,
+        isSelected: Boolean,
+        cellHasFocus: Boolean
+    ): Component {
+        background = if (isSelected) list.selectionBackground else list.background
+        val fg = if (isSelected) list.selectionForeground else list.foreground
+        title.foreground = fg
+        subtitle.foreground = fg
+        title.clear()
+        subtitle.clear()
+        if (value == null) return this
+
+        title.append(value.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
+        if (value.internal) title.append("  internal", UiKit.ITALIC_GRAY_ATTRS)
+        if (value.partitions.any { it.isrIds.size < it.replicaIds.size }) {
+            title.append("  under-replicated", UiKit.ERROR_ATTRS)
+        }
+
+        val detailAttrs = if (isSelected) SimpleTextAttributes.REGULAR_ATTRIBUTES else SimpleTextAttributes.GRAYED_ATTRIBUTES
+        val msgs = if (value.totalMessages == 0L) "empty" else "${UiKit.formatCount(value.totalMessages)} msgs"
+        subtitle.append(
+            "${value.partitionCount} ${if (value.partitionCount == 1) "partition" else "partitions"}  ·  $msgs  ·  RF ${value.replicationFactor}",
+            detailAttrs
+        )
+        return this
+    }
+}
+
 class KafkaDebuggerMainPanel(private val project: Project) : JPanel(BorderLayout()) {
 
     private val settings = KafkaDebuggerSettingsState.getInstance(project)
@@ -49,46 +131,43 @@ class KafkaDebuggerMainPanel(private val project: Project) : JPanel(BorderLayout
 
     private var allTopics: List<TopicInfo> = emptyList()
     private val filteredTopics = mutableListOf<TopicInfo>()
+    private var connecting = false
+    private var suppressTopicSelection = false
+    private var reloadingClusters = false
 
-    private val clusterCombo = ComboBox<ClusterConfig>()
-    private val refreshBtn = iconButton(AllIcons.Actions.Refresh, "Connect / Refresh")
-    private val addClusterBtn = iconButton(AllIcons.General.Add, "Add Cluster")
-    private val editClusterBtn = iconButton(AllIcons.Actions.Edit, "Edit Selected Cluster")
-    private val delClusterBtn = iconButton(AllIcons.General.Remove, "Remove Selected Cluster")
-    private val protoSettingsBtn = JButton("Schemas (Proto/Avro)...", AllIcons.FileTypes.JsonSchema)
-
-    private val topicFilterField = JBTextField().apply {
-        emptyText.text = "Filter topics..."
-    }
-    private val internalCheck = JBCheckBox("Internal", settings.state.showInternalTopics)
-    private val topicListModel = DefaultListModel<TopicInfo>()
-    private val topicList = JBList(topicListModel).apply {
-        selectionMode = ListSelectionModel.SINGLE_SELECTION
-        cellRenderer = object : ColoredListCellRenderer<TopicInfo>() {
+    // ---- header ----
+    private val clusterCombo = ComboBox<ClusterConfig>().apply {
+        preferredSize = Dimension(JBUI.scale(260), preferredSize.height)
+        renderer = object : ColoredListCellRenderer<ClusterConfig>() {
             override fun customizeCellRenderer(
-                list: JList<out TopicInfo>,
-                value: TopicInfo?,
-                index: Int,
-                selected: Boolean,
-                hasFocus: Boolean
+                list: JList<out ClusterConfig>, value: ClusterConfig?, index: Int, selected: Boolean, hasFocus: Boolean
             ) {
-                if (value == null) return
-                icon = AllIcons.Nodes.PpWeb
+                if (value == null) {
+                    append("No cluster configured", UiKit.ITALIC_GRAY_ATTRS)
+                    return
+                }
                 append(value.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
-                append("  ${value.partitionCount}p · ${value.totalMessages}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                append("   ${value.bootstrapServers}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
             }
         }
     }
-    private val explorerStatusLabel = JBLabel("Not connected.").apply {
-        foreground = JBColor.GRAY
-        font = font.deriveFont(11f)
+    private val connectionLabel = JBLabel("● Not connected").apply { foreground = JBColor.GRAY }
+
+    // ---- explorer ----
+    private val topicFilterField = JBTextField().apply { emptyText.text = "Filter topics..." }
+    private val topicCountLabel = JBLabel("").apply { foreground = JBColor.GRAY }
+    private val topicListModel = DefaultListModel<TopicInfo>()
+    private val topicList = JBList(topicListModel).apply {
+        selectionMode = ListSelectionModel.SINGLE_SELECTION
+        cellRenderer = TopicCellRenderer()
     }
 
+    // ---- content ----
     private val rightTabs = JBTabbedPane()
     private var consumerPanel: ConsumerPanel
     private var producerPanel: ProducerPanel
-    private val topicInspectorPanel = TopicInspectorPanel()
-    private val consumerGroupsPanel = ConsumerGroupsPanel()
+    private val topicInspectorPanel: TopicInspectorPanel
+    private val consumerGroupsPanel = ConsumerGroupsPanel(project)
 
     init {
         protoRegistry.reload(settings.state.protoSources)
@@ -96,22 +175,27 @@ class KafkaDebuggerMainPanel(private val project: Project) : JPanel(BorderLayout
         producerPanel = ProducerPanel(project)
         consumerPanel = ConsumerPanel(project) { topic, key, payload, headers, protoType ->
             producerPanel.preFillFromReplay(topic, key, payload, headers, protoType)
-            rightTabs.selectedIndex = 1
+            rightTabs.selectedIndex = TAB_PRODUCER
         }
+        topicInspectorPanel = TopicInspectorPanel(
+            onConsume = { rightTabs.selectedIndex = TAB_MESSAGES },
+            onProduce = { topic ->
+                producerPanel.selectTopic(topic)
+                rightTabs.selectedIndex = TAB_PRODUCER
+            }
+        )
 
-        rightTabs.addTab("Message Debugger", consumerPanel)
-        rightTabs.addTab("Producer", producerPanel)
-        rightTabs.addTab("Topic Inspector", topicInspectorPanel)
-        rightTabs.addTab("Consumer Groups", consumerGroupsPanel)
+        rightTabs.addTab("Messages", AllIcons.Nodes.PpWeb, consumerPanel)
+        rightTabs.addTab("Producer", AllIcons.Actions.Execute, producerPanel)
+        rightTabs.addTab("Topic Inspector", AllIcons.General.Information, topicInspectorPanel)
+        rightTabs.addTab("Consumer Groups", AllIcons.General.Settings, consumerGroupsPanel)
 
         val leftExplorer = buildLeftExplorer().apply {
-            minimumSize = Dimension(140, 0)
-            preferredSize = Dimension(220, 0)
+            minimumSize = Dimension(JBUI.scale(150), 0)
+            preferredSize = Dimension(JBUI.scale(260), 0)
         }
-        rightTabs.minimumSize = Dimension(250, 0)
-        rightTabs.preferredSize = Dimension(600, 0)
 
-        val splitter = JBSplitter(false, 0.24f).apply {
+        val splitter = JBSplitter(false, 0.26f).apply {
             setHonorComponentsMinimumSize(false)
             firstComponent = leftExplorer
             secondComponent = rightTabs
@@ -121,210 +205,293 @@ class KafkaDebuggerMainPanel(private val project: Project) : JPanel(BorderLayout
         add(splitter, BorderLayout.CENTER)
 
         reloadClustersCombo()
+        setExplorerEmptyState()
         wireListeners()
     }
 
-    private fun iconButton(icon: Icon, tooltip: String): JButton = JButton(icon).apply {
-        setToolTipText(HtmlChunk.text(tooltip))
-        preferredSize = Dimension(28, 28)
-        isFocusable = false
-        isContentAreaFilled = false
-        border = JBUI.Borders.empty(2)
-    }
+    // ------------------------------------------------------------------ layout
 
-    private fun buildTopHeader(): JComponent {
-        val left = JPanel(FlowLayout(FlowLayout.LEFT, 4, 2)).apply {
-            add(JBLabel("Cluster:").apply { foreground = JBColor.GRAY })
-            add(clusterCombo.apply { preferredSize = Dimension(230, 26) })
-            add(addClusterBtn)
-            add(editClusterBtn)
-            add(delClusterBtn)
-            add(refreshBtn)
-        }
-        val right = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 2)).apply {
-            add(protoSettingsBtn)
-        }
-        return JPanel(BorderLayout()).apply {
-            border = BorderFactory.createCompoundBorder(
-                BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border()),
-                JBUI.Borders.empty(3, 6)
-            )
-            add(left, BorderLayout.WEST)
-            add(right, BorderLayout.EAST)
+    private fun buildTopHeader(): JPanel {
+        val clusterActions = UiKit.iconToolbar(
+            "KafkaDebuggerCluster", this,
+            ToolbarAction("Add cluster", AllIcons.General.Add) { addCluster() },
+            ToolbarAction("Edit selected cluster", AllIcons.Actions.Edit, { selectedCluster() != null }) { editCluster() },
+            ToolbarAction("Remove selected cluster", AllIcons.General.Remove, { selectedCluster() != null }) { removeCluster() },
+            UiKit.separatorAction(),
+            ToolbarAction("Connect / refresh", AllIcons.Actions.Refresh, { !connecting && selectedCluster() != null }) { refreshCluster() },
+            UiKit.separatorAction(),
+            ToolbarAction("Schemas & topic mappings (Protobuf / Avro)...", AllIcons.FileTypes.JsonSchema) { openSchemaSettings() }
+        )
+
+        // Wraps instead of clipping when the tool window is narrow or docked at the side.
+        return JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(8), JBUI.scale(2))).apply {
+            border = UiKit.compound(UiKit.bottomBorder(), JBUI.Borders.empty(2, 4))
+            add(UiKit.labeled("Cluster", clusterCombo))
+            add(clusterActions)
+            add(connectionLabel)
         }
     }
 
-    private fun buildLeftExplorer(): JComponent {
-        val addTopicBtn = iconButton(AllIcons.General.Add, "Create Topic").apply {
-            addActionListener { createTopicDialog() }
-        }
-        val delTopicBtn = iconButton(AllIcons.Actions.GC, "Delete Selected Topic").apply {
-            addActionListener { deleteSelectedTopic() }
-        }
+    private fun buildLeftExplorer(): JPanel {
+        val toolbar = UiKit.iconToolbar(
+            "KafkaDebuggerTopics", this,
+            ToolbarAction("Create topic", AllIcons.General.Add, { selectedCluster() != null }) { createTopicDialog() },
+            ToolbarAction("Delete selected topic", AllIcons.Actions.GC, { topicList.selectedIndex >= 0 }) { deleteSelectedTopic() },
+            object : DumbAwareToggleAction("Show internal topics", "Show internal topics", AllIcons.General.Filter) {
+                override fun isSelected(e: AnActionEvent): Boolean = settings.state.showInternalTopics
+                override fun setSelected(e: AnActionEvent, state: Boolean) {
+                    settings.state.showInternalTopics = state
+                    if (selectedCluster() != null) refreshCluster()
+                }
 
-        val headerBar = JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.empty(4, 6, 2, 4)
-            add(JBLabel("Topics").apply { font = font.deriveFont(java.awt.Font.BOLD) }, BorderLayout.WEST)
-            add(JPanel(FlowLayout(FlowLayout.RIGHT, 2, 0)).apply {
-                add(internalCheck)
-                add(addTopicBtn)
-                add(delTopicBtn)
-            }, BorderLayout.EAST)
-        }
+                override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+            }
+        )
 
+        val header = JPanel(BorderLayout()).apply {
+            border = JBUI.Borders.empty(2, 8, 0, 2)
+            add(JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), 0)).apply {
+                isOpaque = false
+                add(JBLabel("Topics").apply { font = font.deriveFont(Font.BOLD) })
+                add(topicCountLabel)
+            }, BorderLayout.CENTER)
+            add(toolbar, BorderLayout.EAST)
+        }
         val searchBar = JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.empty(2, 6, 4, 6)
+            border = JBUI.Borders.empty(2, 8, 4, 8)
             add(topicFilterField, BorderLayout.CENTER)
         }
-
-        val topBox = JPanel(BorderLayout()).apply {
-            add(headerBar, BorderLayout.NORTH)
+        val top = JPanel(BorderLayout()).apply {
+            add(header, BorderLayout.NORTH)
             add(searchBar, BorderLayout.SOUTH)
         }
 
-        val scroll = JBScrollPane(topicList).apply {
-            border = BorderFactory.createMatteBorder(1, 0, 1, 0, JBColor.border())
-        }
-
         return JPanel(BorderLayout()).apply {
-            border = BorderFactory.createMatteBorder(0, 0, 0, 1, JBColor.border())
-            add(topBox, BorderLayout.NORTH)
-            add(scroll, BorderLayout.CENTER)
-            add(explorerStatusLabel.apply { border = JBUI.Borders.empty(3, 6) }, BorderLayout.SOUTH)
+            border = javax.swing.BorderFactory.createMatteBorder(0, 0, 0, 1, JBColor.border())
+            add(top, BorderLayout.NORTH)
+            add(JBScrollPane(topicList).apply { border = UiKit.topBorder() }, BorderLayout.CENTER)
         }
     }
 
+    // ------------------------------------------------------------------ wiring
+
     private fun wireListeners() {
-        refreshBtn.addActionListener { refreshCluster() }
-        addClusterBtn.addActionListener {
-            val dlg = ClusterDialog(project)
-            if (dlg.showAndGet()) {
-                val cfg = dlg.buildClusterConfig()
-                settings.state.clusters.add(cfg)
-                reloadClustersCombo(selectId = cfg.id)
-                refreshCluster()
-            }
-        }
-        editClusterBtn.addActionListener {
-            val current = selectedCluster() ?: return@addActionListener
-            val dlg = ClusterDialog(project, current)
-            if (dlg.showAndGet()) {
-                val updated = dlg.buildClusterConfig()
-                val idx = settings.state.clusters.indexOfFirst { it.id == current.id }
-                if (idx >= 0) {
-                    settings.state.clusters[idx] = updated
-                    reloadClustersCombo(selectId = updated.id)
-                }
-            }
-        }
-        delClusterBtn.addActionListener {
-            val current = selectedCluster() ?: return@addActionListener
-            val confirm = Messages.showYesNoDialog(
-                project,
-                "Remove cluster '${current.name}'?",
-                "Remove Cluster",
-                Messages.getQuestionIcon()
-            )
-            if (confirm == Messages.YES) {
-                settings.state.clusters.removeIf { it.id == current.id }
-                reloadClustersCombo()
-            }
-        }
-        protoSettingsBtn.addActionListener {
-            val dlg = ProtoSettingsDialog(project)
-            if (dlg.showAndGet()) {
-                consumerPanel.refreshProtoTypesCombo()
-                producerPanel.refreshProtoTypesCombo()
-            }
-        }
-        internalCheck.addActionListener {
-            settings.state.showInternalTopics = internalCheck.isSelected
-            refreshCluster()
-        }
         topicFilterField.document.addDocumentListener(object : DocumentListener {
             override fun insertUpdate(e: DocumentEvent?) = applyTopicFilter()
             override fun removeUpdate(e: DocumentEvent?) = applyTopicFilter()
             override fun changedUpdate(e: DocumentEvent?) = applyTopicFilter()
         })
+
+        // Selection (mouse or keyboard) drives every tab, so arrow-key browsing works too.
+        topicList.addListSelectionListener { e ->
+            if (e.valueIsAdjusting || suppressTopicSelection) return@addListSelectionListener
+            selectedTopic()?.let { onTopicSelected(it) }
+        }
         topicList.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
-                val idx = topicList.selectedIndex
-                if (idx in filteredTopics.indices) {
-                    val topic = filteredTopics[idx]
-                    consumerPanel.selectTopic(topic)
-                    selectedCluster()?.let { topicInspectorPanel.loadTopic(it, topic.name) }
-                    if (e.clickCount >= 2) {
-                        rightTabs.selectedIndex = 0
-                    }
+                if (e.clickCount == 2 && SwingUtilities.isLeftMouseButton(e) && selectedTopic() != null) {
+                    rightTabs.selectedIndex = TAB_MESSAGES
                 }
             }
         })
+        UiKit.installPopup(
+            topicList,
+            onBeforeShow = { e ->
+                val i = topicList.locationToIndex(e.point)
+                if (i >= 0 && topicList.getCellBounds(i, i)?.contains(e.point) == true) topicList.selectedIndex = i
+            }
+        ) {
+            val t = selectedTopic()
+            if (t == null) emptyList()
+            else listOf(
+                "View messages" to { rightTabs.selectedIndex = TAB_MESSAGES },
+                "Produce to topic" to {
+                    producerPanel.selectTopic(t.name)
+                    rightTabs.selectedIndex = TAB_PRODUCER
+                },
+                "Copy topic name" to {
+                    @Suppress("UsePropertyAccessSyntax")
+                    CopyPasteManager.getInstance().setContents(StringSelection(t.name))
+                },
+                null,
+                "Delete topic..." to { deleteSelectedTopic() }
+            )
+        }
+        // Switching cluster drops the old cluster's topics so the explorer never shows stale data.
+        clusterCombo.addActionListener {
+            if (reloadingClusters) return@addActionListener
+            allTopics = emptyList()
+            applyTopicFilter()
+            setConnectionState("Not connected", JBColor.GRAY)
+            setExplorerEmptyState()
+        }
+    }
+
+    private fun onTopicSelected(topic: TopicInfo) {
+        consumerPanel.selectTopic(topic)
+        producerPanel.selectTopic(topic.name)
+        selectedCluster()?.let { topicInspectorPanel.loadTopic(it, topic.name) }
+    }
+
+    private fun selectedTopic(): TopicInfo? = topicList.selectedValue
+
+    // ------------------------------------------------------------------ cluster actions
+
+    private fun addCluster() {
+        val dlg = ClusterDialog(project)
+        if (dlg.showAndGet()) {
+            val cfg = dlg.buildClusterConfig()
+            settings.state.clusters.add(cfg)
+            reloadClustersCombo(selectId = cfg.id)
+            refreshCluster()
+        }
+    }
+
+    private fun editCluster() {
+        val current = selectedCluster() ?: return
+        val dlg = ClusterDialog(project, current)
+        if (dlg.showAndGet()) {
+            val updated = dlg.buildClusterConfig()
+            val idx = settings.state.clusters.indexOfFirst { it.id == current.id }
+            if (idx >= 0) {
+                settings.state.clusters[idx] = updated
+                reloadClustersCombo(selectId = updated.id)
+                refreshCluster()
+            }
+        }
+    }
+
+    private fun removeCluster() {
+        val current = selectedCluster() ?: return
+        val confirm = Messages.showYesNoDialog(
+            project,
+            "Remove cluster '${current.name}'?",
+            "Remove Cluster",
+            Messages.getQuestionIcon()
+        )
+        if (confirm == Messages.YES) {
+            settings.state.clusters.removeIf { it.id == current.id }
+            reloadClustersCombo()
+            allTopics = emptyList()
+            applyTopicFilter()
+            setConnectionState("Not connected", JBColor.GRAY)
+        }
+    }
+
+    private fun openSchemaSettings() {
+        val dlg = ProtoSettingsDialog(project)
+        if (dlg.showAndGet()) {
+            consumerPanel.refreshProtoTypesCombo()
+            producerPanel.refreshProtoTypesCombo()
+        }
     }
 
     private fun reloadClustersCombo(selectId: String? = null) {
         val prevId = selectId ?: selectedCluster()?.id
-        clusterCombo.removeAllItems()
-        settings.state.clusters.forEach { clusterCombo.addItem(it) }
-        if (prevId != null) {
-            val match = settings.state.clusters.firstOrNull { it.id == prevId }
-            if (match != null) clusterCombo.selectedItem = match
+        reloadingClusters = true
+        try {
+            clusterCombo.removeAllItems()
+            settings.state.clusters.forEach { clusterCombo.addItem(it) }
+            if (prevId != null) {
+                val match = settings.state.clusters.firstOrNull { it.id == prevId }
+                if (match != null) clusterCombo.selectedItem = match
+            }
+        } finally {
+            reloadingClusters = false
         }
+        setExplorerEmptyState()
     }
 
     private fun selectedCluster(): ClusterConfig? = clusterCombo.selectedItem as? ClusterConfig
 
+    // ------------------------------------------------------------------ connection state
+
+    private fun setConnectionState(text: String, color: java.awt.Color) {
+        val shown = if (text.length > 90) text.take(90) + "..." else text
+        connectionLabel.text = "● $shown"
+        connectionLabel.foreground = color
+        connectionLabel.setToolTipText(HtmlChunk.text(text))
+    }
+
+    private fun setExplorerEmptyState() {
+        topicList.emptyText.clear()
+        if (selectedCluster() == null) {
+            topicList.emptyText.text = "No cluster configured"
+            topicList.emptyText.appendSecondaryText(
+                "Add a cluster", SimpleTextAttributes.LINK_ATTRIBUTES, ActionListener { addCluster() }
+            )
+        } else {
+            topicList.emptyText.text = "Not connected"
+            topicList.emptyText.appendSecondaryText(
+                "Connect", SimpleTextAttributes.LINK_ATTRIBUTES, ActionListener { refreshCluster() }
+            )
+        }
+    }
+
     private fun refreshCluster() {
         val cluster = selectedCluster() ?: return
-        refreshBtn.isEnabled = false
-        explorerStatusLabel.text = "Connecting to ${cluster.bootstrapServers}..."
+        connecting = true
+        setConnectionState("Connecting to ${cluster.bootstrapServers}...", JBColor.GRAY)
 
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
-                val topics = KafkaClientService.listTopics(cluster, internalCheck.isSelected)
+                val topics = KafkaClientService.listTopics(cluster, settings.state.showInternalTopics)
                 SwingUtilities.invokeLater {
-                    refreshBtn.isEnabled = true
+                    connecting = false
                     allTopics = topics
                     applyTopicFilter()
                     consumerPanel.setClusterAndTopics(cluster, topics)
                     producerPanel.setClusterAndTopics(cluster, topics)
                     consumerGroupsPanel.setCluster(cluster)
-                    explorerStatusLabel.text = "${topics.size} topics loaded."
+                    setConnectionState("${cluster.name} · ${topics.size} topics", UiKit.OK_COLOR)
+                    topicList.emptyText.clear()
+                    topicList.emptyText.text = "No topics"
                 }
             } catch (e: Exception) {
                 SwingUtilities.invokeLater {
-                    refreshBtn.isEnabled = true
-                    explorerStatusLabel.text = "Error: ${e.cause?.message ?: e.message}"
+                    connecting = false
+                    setConnectionState("Connection failed: ${e.cause?.message ?: e.message}", UiKit.ERROR_COLOR)
+                    setExplorerEmptyState()
                 }
             }
         }
     }
 
+    // ------------------------------------------------------------------ topics
+
     private fun applyTopicFilter() {
         val q = topicFilterField.text.trim().lowercase()
+        val keep = selectedTopic()?.name
         filteredTopics.clear()
-        topicListModel.clear()
-        allTopics.filter { q.isEmpty() || it.name.lowercase().contains(q) }.forEach { t ->
-            filteredTopics.add(t)
-            topicListModel.addElement(t)
+        suppressTopicSelection = true
+        try {
+            topicListModel.clear()
+            allTopics.filter { q.isEmpty() || it.name.lowercase().contains(q) }.forEach { t ->
+                filteredTopics.add(t)
+                topicListModel.addElement(t)
+            }
+            if (keep != null) {
+                val i = filteredTopics.indexOfFirst { it.name == keep }
+                if (i >= 0) topicList.selectedIndex = i
+            }
+        } finally {
+            suppressTopicSelection = false
+        }
+        topicCountLabel.text = when {
+            allTopics.isEmpty() -> ""
+            filteredTopics.size == allTopics.size -> "${allTopics.size}"
+            else -> "${filteredTopics.size} / ${allTopics.size}"
         }
     }
 
     private fun createTopicDialog() {
         val cluster = selectedCluster() ?: return
-        val name = Messages.showInputDialog(project, "Topic name:", "Create Kafka Topic", null)
-            ?.trim().orEmpty()
-        if (name.isEmpty()) return
-        val partsStr = Messages.showInputDialog(project, "Partitions:", "Create Kafka Topic", null, "3", null)
-            ?.trim() ?: return
-        val rfStr = Messages.showInputDialog(project, "Replication factor:", "Create Kafka Topic", null, "1", null)
-            ?.trim() ?: return
-
-        val parts = partsStr.toIntOrNull() ?: 1
-        val rf = rfStr.toShortOrNull() ?: 1
+        val dlg = CreateTopicDialog(project)
+        if (!dlg.showAndGet()) return
 
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
-                KafkaClientService.createTopic(cluster, name, parts, rf)
+                KafkaClientService.createTopic(cluster, dlg.topicName, dlg.partitions, dlg.replicationFactor)
                 SwingUtilities.invokeLater { refreshCluster() }
             } catch (e: Exception) {
                 SwingUtilities.invokeLater {
@@ -336,9 +503,7 @@ class KafkaDebuggerMainPanel(private val project: Project) : JPanel(BorderLayout
 
     private fun deleteSelectedTopic() {
         val cluster = selectedCluster() ?: return
-        val idx = topicList.selectedIndex
-        if (idx !in filteredTopics.indices) return
-        val topic = filteredTopics[idx]
+        val topic = selectedTopic() ?: return
 
         val confirm = Messages.showYesNoDialog(
             project,
@@ -358,5 +523,10 @@ class KafkaDebuggerMainPanel(private val project: Project) : JPanel(BorderLayout
                 }
             }
         }
+    }
+
+    private companion object {
+        const val TAB_MESSAGES = 0
+        const val TAB_PRODUCER = 1
     }
 }

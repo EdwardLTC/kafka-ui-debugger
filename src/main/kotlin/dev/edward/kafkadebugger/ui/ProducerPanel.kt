@@ -2,16 +2,21 @@ package dev.edward.kafkadebugger.ui
 
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
+import com.intellij.icons.AllIcons
 import com.intellij.ide.setToolTipText
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CustomShortcutSet
+import com.intellij.openapi.actionSystem.KeyboardShortcut
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.util.text.HtmlChunk
+import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
+import com.intellij.ui.ToolbarDecorator
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.components.JBScrollPane
-import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
@@ -23,20 +28,28 @@ import dev.edward.kafkadebugger.proto.ProtoRegistryService
 import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
-import java.awt.Font
-import javax.swing.BorderFactory
+import java.awt.event.InputEvent
+import java.awt.event.KeyEvent
 import javax.swing.JButton
+import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.KeyStroke
 import javax.swing.SwingUtilities
 import javax.swing.table.DefaultTableModel
 
-class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
+/**
+ * Producer.
+ *
+ * Layout: wrapping "target" + "encoding" bar, a full-width JSON editor (IDE highlighting) with headers below it,
+ * and a sticky footer with the status line and the Send button (Ctrl/Cmd+Enter works from the editor).
+ */
+class ProducerPanel(private val project: Project) : JPanel(BorderLayout()) {
 
-    enum class PayloadFormat {
-        UTF8_JSON,
-        PROTOBUF_FROM_JSON,
-        AVRO_FROM_JSON,
-        HEX_BYTES
+    enum class PayloadFormat(val label: String) {
+        UTF8_JSON("UTF-8 text / JSON"),
+        PROTOBUF_FROM_JSON("Protobuf (from JSON)"),
+        AVRO_FROM_JSON("Avro (from JSON)"),
+        HEX_BYTES("Raw bytes (hex)")
     }
 
     private val protoRegistry = ProtoRegistryService.getInstance(project)
@@ -44,26 +57,48 @@ class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
 
     private var currentCluster: ClusterConfig? = null
 
-    private val topicCombo = ComboBox<String>().apply { isEditable = true }
-    private val partitionField = JBTextField("Auto", 5)
-    private val keyField = JBTextField("", 20)
-    private val formatCombo = ComboBox(PayloadFormat.entries.toTypedArray())
-    private val protoTypeCombo = ComboBox<String>()
+    private val topicCombo = ComboBox<String>().apply {
+        isEditable = true
+        preferredSize = Dimension(JBUI.scale(230), preferredSize.height)
+    }
+    private val partitionField = JBTextField("Auto", 6).apply {
+        setToolTipText(HtmlChunk.text("Partition number, or 'Auto' to let Kafka choose from the key"))
+    }
+    private val keyField = JBTextField("", 20).apply {
+        emptyText.text = "optional"
+    }
+    private val formatCombo = ComboBox(PayloadFormat.entries.toTypedArray()).apply {
+        renderer = object : ColoredListCellRenderer<PayloadFormat>() {
+            override fun customizeCellRenderer(
+                list: JList<out PayloadFormat>, value: PayloadFormat?, index: Int, selected: Boolean, hasFocus: Boolean
+            ) {
+                if (value != null) append(value.label)
+            }
+        }
+    }
+    private val protoTypeCombo = ComboBox<String>().apply {
+        preferredSize = Dimension(JBUI.scale(260), preferredSize.height)
+    }
     private val confluentSchemaIdField = JBTextField("", 6).apply {
+        emptyText.text = "none"
         setToolTipText(HtmlChunk.text("Optional Confluent Schema Registry ID (leave empty for raw protobuf)"))
     }
 
-    private val headersModel = DefaultTableModel(arrayOf("Key", "Value"), 0)
-    private val headersTable = JBTable(headersModel)
+    private val headersModel = DefaultTableModel(arrayOf("Header", "Value"), 0)
+    private val headersTable = JBTable(headersModel).apply {
+        rowHeight = JBUI.scale(22)
+        emptyText.text = "No headers"
+    }
 
-    private val payloadArea = JBTextArea().apply {
-        font = Font(Font.MONOSPACED, Font.PLAIN, 13)
+    private val payloadView = CodeView(project, editable = true, extension = "json").apply {
         text = "{\n  \"id\": \"123\",\n  \"status\": \"CREATED\"\n}"
     }
-    private val sendButton = JButton("Send Message")
-    private val formatJsonButton = JButton("Format JSON")
-    private val generateExampleButton = JButton("Generate Example")
-    private val statusLabel = JBLabel("Ready to produce.")
+    private val sendButton = JButton("Send", AllIcons.Actions.Execute).apply {
+        setToolTipText(HtmlChunk.text("Send message (Ctrl/Cmd+Enter in the payload editor)"))
+    }
+    private val generateLink = UiKit.link("Generate example") { generateExample() }
+    private val formatLink = UiKit.link("Format JSON") { formatJson() }
+    private val statusLabel = JBLabel("Ready to produce.").apply { foreground = JBColor.GRAY }
 
     init {
         refreshProtoTypesCombo()
@@ -73,105 +108,101 @@ class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
     }
 
     private fun buildLayout() {
-        // Row 1: Topic / Partition / Key + Send button (always visible, right-aligned)
-        val row1 = JPanel(BorderLayout(6, 0)).apply {
-            border = JBUI.Borders.empty(3, 0)
-            val left = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
-                add(JBLabel("Topic:"))
-                add(topicCombo.apply { preferredSize = Dimension(200, 26) })
-                add(JBLabel("Partition:"))
-                add(partitionField)
-                add(JBLabel("Key:"))
-                add(keyField)
-            }
-            val right = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply {
-                add(sendButton.apply {
-                    preferredSize = Dimension(130, 28)
-                    font = font.deriveFont(Font.BOLD)
-                })
-            }
-            add(left, BorderLayout.CENTER)
-            add(right, BorderLayout.EAST)
-        }
+        val gap = JBUI.scale(10)
 
-        // Row 2: Format / Schema / Confluent ID / helper buttons
-        val row2 = JPanel(FlowLayout(FlowLayout.LEFT, 6, 3)).apply {
-            add(JBLabel("Format:"))
-            add(formatCombo)
-            add(JBLabel("Proto type:"))
-            add(protoTypeCombo.apply { preferredSize = Dimension(220, 26) })
-            add(JBLabel("Confluent ID:"))
-            add(confluentSchemaIdField)
-            add(generateExampleButton)
-            add(formatJsonButton)
+        val targetBar = JPanel(WrapLayout(FlowLayout.LEFT, gap, JBUI.scale(4))).apply {
+            add(UiKit.labeled("Topic", topicCombo))
+            add(UiKit.labeled("Partition", partitionField))
+            add(UiKit.labeled("Key", keyField))
         }
-
+        val encodingBar = JPanel(WrapLayout(FlowLayout.LEFT, gap, JBUI.scale(4))).apply {
+            add(UiKit.labeled("Format", formatCombo))
+            add(UiKit.labeled("Schema", protoTypeCombo))
+            add(UiKit.labeled("Confluent ID", confluentSchemaIdField))
+            add(generateLink)
+            add(formatLink)
+        }
         val topPanel = JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.empty(4)
-            add(row1, BorderLayout.NORTH)
-            add(row2, BorderLayout.CENTER)
-            add(statusLabel.apply { border = JBUI.Borders.empty(2, 6) }, BorderLayout.SOUTH)
-        }
-
-        val addHeaderBtn = JButton("+ Header").apply {
-            addActionListener { headersModel.addRow(arrayOf("trace-id", "abc-123")) }
-        }
-        val removeHeaderBtn = JButton("- Remove").apply {
-            addActionListener {
-                val row = headersTable.selectedRow
-                if (row >= 0) headersModel.removeRow(row)
-            }
-        }
-        val headersPanel = JPanel(BorderLayout()).apply {
-            border = BorderFactory.createMatteBorder(0, 1, 0, 0, JBColor.border())
-            val hdrBar = JPanel(BorderLayout()).apply {
-                border = JBUI.Borders.empty(4, 6)
-                add(JBLabel("Headers").apply { font = font.deriveFont(Font.BOLD) }, BorderLayout.WEST)
-                add(JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0)).apply {
-                    add(addHeaderBtn)
-                    add(removeHeaderBtn)
-                }, BorderLayout.EAST)
-            }
-            add(hdrBar, BorderLayout.NORTH)
-            add(JBScrollPane(headersTable).apply {
-                border = BorderFactory.createMatteBorder(1, 0, 0, 0, JBColor.border())
-            }, BorderLayout.CENTER)
+            border = UiKit.compound(UiKit.bottomBorder(), JBUI.Borders.empty(2, 4))
+            add(targetBar, BorderLayout.NORTH)
+            add(encodingBar, BorderLayout.CENTER)
         }
 
         val payloadPanel = JPanel(BorderLayout()).apply {
-            val payBar = JPanel(BorderLayout()).apply {
-                border = JBUI.Borders.empty(4, 6)
-                add(JBLabel("Payload").apply { font = font.deriveFont(Font.BOLD) }, BorderLayout.WEST)
-            }
-            add(payBar, BorderLayout.NORTH)
-            add(JBScrollPane(payloadArea).apply {
-                border = BorderFactory.createMatteBorder(1, 0, 0, 0, JBColor.border())
-            }, BorderLayout.CENTER)
+            add(UiKit.sectionTitle("Payload"), BorderLayout.NORTH)
+            add(payloadView, BorderLayout.CENTER)
         }
 
-        val splitter = JBSplitter(false, 0.68f).apply {
+        val headersPanel = JPanel(BorderLayout()).apply {
+            add(UiKit.sectionTitle("Headers"), BorderLayout.NORTH)
+            add(
+                ToolbarDecorator.createDecorator(headersTable)
+                    .setAddAction { headersModel.addRow(arrayOf("", "")) }
+                    .setRemoveAction {
+                        if (headersTable.isEditing) headersTable.cellEditor?.stopCellEditing()
+                        val row = headersTable.selectedRow
+                        if (row >= 0) headersModel.removeRow(row)
+                    }
+                    .disableUpDownActions()
+                    .createPanel(),
+                BorderLayout.CENTER
+            )
+        }
+
+        // Headers sit below the payload (full width) so the editor is never squeezed by a side column.
+        val splitter = JBSplitter(true, 0.72f).apply {
+            setHonorComponentsMinimumSize(false)
             firstComponent = payloadPanel
             secondComponent = headersPanel
         }
 
+        val footer = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+            border = UiKit.compound(UiKit.topBorder(), JBUI.Borders.empty(4, 8))
+            add(statusLabel, BorderLayout.CENTER)
+            add(sendButton, BorderLayout.EAST)
+        }
+
         add(topPanel, BorderLayout.NORTH)
         add(splitter, BorderLayout.CENTER)
+        add(footer, BorderLayout.SOUTH)
     }
 
     private fun wireListeners() {
         formatCombo.addActionListener { updateProtoFieldState() }
         protoTypeCombo.addActionListener { autoSuggestFormat() }
-        generateExampleButton.addActionListener { generateExample() }
-        formatJsonButton.addActionListener {
-            try {
-                val parsed = JsonParser.parseString(payloadArea.text)
-                payloadArea.text = gson.toJson(parsed)
-            } catch (e: Exception) {
-                statusLabel.foreground = JBColor.RED
-                statusLabel.text = "Invalid JSON: ${e.message}"
-            }
-        }
         sendButton.addActionListener { send() }
+
+        object : DumbAwareAction() {
+            override fun actionPerformed(e: AnActionEvent) = send()
+        }.registerCustomShortcutSet(
+            CustomShortcutSet(
+                KeyboardShortcut(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.CTRL_DOWN_MASK), null),
+                KeyboardShortcut(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.META_DOWN_MASK), null)
+            ),
+            payloadView.editorField
+        )
+    }
+
+    private fun setStatus(text: String, kind: Kind = Kind.INFO) {
+        statusLabel.foreground = when (kind) {
+            Kind.INFO -> JBColor.GRAY
+            Kind.OK -> UiKit.OK_COLOR
+            Kind.ERROR -> UiKit.ERROR_COLOR
+        }
+        statusLabel.text = text
+        statusLabel.setToolTipText(HtmlChunk.text(text))
+    }
+
+    private enum class Kind { INFO, OK, ERROR }
+
+    private fun formatJson() {
+        try {
+            val parsed = JsonParser.parseString(payloadView.text)
+            payloadView.text = gson.toJson(parsed)
+            setStatus("JSON formatted.")
+        } catch (e: Exception) {
+            setStatus("Invalid JSON: ${e.message}", Kind.ERROR)
+        }
     }
 
     private fun autoSuggestFormat() {
@@ -190,21 +221,18 @@ class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
     private fun generateExample() {
         val msgType = protoTypeCombo.selectedItem?.toString()
         if (msgType.isNullOrBlank()) {
-            statusLabel.foreground = JBColor.RED
-            statusLabel.text = "Select a Schema Type first to generate an example."
+            setStatus("Select a Schema first to generate an example.", Kind.ERROR)
             return
         }
         val result = protoRegistry.generateExample(msgType)
         if (result == null) {
-            statusLabel.foreground = JBColor.RED
-            statusLabel.text = "No schema loaded for '$msgType'. Check Schemas (Proto/Avro)..."
+            setStatus("No schema loaded for '$msgType'. Check the Schemas settings.", Kind.ERROR)
             return
         }
         val (key, json) = result
         keyField.text = key
-        payloadArea.text = json
-        statusLabel.foreground = JBColor.foreground()
-        statusLabel.text = "Example generated from schema: $msgType"
+        payloadView.text = json
+        setStatus("Example generated from schema: $msgType")
     }
 
     private fun updateProtoFieldState() {
@@ -212,7 +240,12 @@ class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
         val isSchema = fmt == PayloadFormat.PROTOBUF_FROM_JSON || fmt == PayloadFormat.AVRO_FROM_JSON
         protoTypeCombo.isEnabled = isSchema
         confluentSchemaIdField.isEnabled = isSchema
+        generateLink.isEnabled = isSchema
+        formatLink.isEnabled = fmt != PayloadFormat.HEX_BYTES
+        payloadView.setFileType(if (fmt == PayloadFormat.HEX_BYTES) "txt" else "json")
     }
+
+    // ------------------------------------------------------------------ public API (used by the main panel)
 
     fun setClusterAndTopics(cluster: ClusterConfig?, topics: List<TopicInfo>) {
         currentCluster = cluster
@@ -222,6 +255,10 @@ class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
         if (prev != null && topics.any { it.name == prev }) {
             topicCombo.selectedItem = prev
         }
+    }
+
+    fun selectTopic(topicName: String) {
+        topicCombo.selectedItem = topicName
     }
 
     fun refreshProtoTypesCombo() {
@@ -240,7 +277,7 @@ class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
     ) {
         topicCombo.selectedItem = topic
         keyField.text = key ?: ""
-        payloadArea.text = payload
+        payloadView.text = payload
         headersModel.rowCount = 0
         headers.forEach { h ->
             headersModel.addRow(arrayOf(h.key, h.valueAsUtf8()))
@@ -256,31 +293,33 @@ class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
             formatCombo.selectedItem = PayloadFormat.UTF8_JSON
         }
         updateProtoFieldState()
-        statusLabel.foreground = JBColor.foreground()
-        statusLabel.text = "Loaded message from Consumer for replay."
+        setStatus("Loaded message from the Message Debugger for replay.")
     }
+
+    // ------------------------------------------------------------------ send
 
     private fun send() {
         val cluster = currentCluster
         if (cluster == null) {
-            statusLabel.foreground = JBColor.RED
-            statusLabel.text = "No cluster selected."
+            setStatus("No cluster selected.", Kind.ERROR)
             return
         }
         val topic = topicCombo.selectedItem?.toString()?.trim()
         if (topic.isNullOrBlank()) {
-            statusLabel.foreground = JBColor.RED
-            statusLabel.text = "Topic is required."
+            setStatus("Topic is required.", Kind.ERROR)
             return
         }
 
         if (headersTable.isEditing) headersTable.cellEditor?.stopCellEditing()
 
         val partitionText = partitionField.text.trim()
-        val partition = if (partitionText.equals("Auto", ignoreCase = true) || partitionText.isEmpty()) {
+        val partition: Int? = if (partitionText.equals("Auto", ignoreCase = true) || partitionText.isEmpty()) {
             null
         } else {
-            partitionText.toIntOrNull()
+            partitionText.toIntOrNull() ?: run {
+                setStatus("Partition must be a number or 'Auto'.", Kind.ERROR)
+                return
+            }
         }
 
         val keyBytes = keyField.text.let { if (it.isEmpty()) null else it.toByteArray(Charsets.UTF_8) }
@@ -293,26 +332,25 @@ class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
             }
         }
 
+        val payloadText = payloadView.text
         val valueBytes: ByteArray = try {
             when (formatCombo.selectedItem as PayloadFormat) {
-                PayloadFormat.UTF8_JSON -> payloadArea.text.toByteArray(Charsets.UTF_8)
-                PayloadFormat.HEX_BYTES -> parseHex(payloadArea.text)
+                PayloadFormat.UTF8_JSON -> payloadText.toByteArray(Charsets.UTF_8)
+                PayloadFormat.HEX_BYTES -> parseHex(payloadText)
                 PayloadFormat.PROTOBUF_FROM_JSON, PayloadFormat.AVRO_FROM_JSON -> {
                     val msgType = protoTypeCombo.selectedItem?.toString()
                         ?: throw IllegalArgumentException("Select a Protobuf / Avro schema type")
                     val schemaId = confluentSchemaIdField.text.trim().toIntOrNull()
-                    protoRegistry.encodeJsonToSchema(payloadArea.text, msgType, schemaId)
+                    protoRegistry.encodeJsonToSchema(payloadText, msgType, schemaId)
                 }
             }
         } catch (e: Exception) {
-            statusLabel.foreground = JBColor.RED
-            statusLabel.text = "Encode error: ${e.message}"
+            setStatus("Encode error: ${e.message}", Kind.ERROR)
             return
         }
 
         sendButton.isEnabled = false
-        statusLabel.foreground = JBColor.foreground()
-        statusLabel.text = "Sending..."
+        setStatus("Sending...")
 
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
@@ -326,15 +364,15 @@ class ProducerPanel(project: Project) : JPanel(BorderLayout()) {
                 )
                 SwingUtilities.invokeLater {
                     sendButton.isEnabled = true
-                    statusLabel.foreground = JBColor.foreground()
-                    statusLabel.text =
-                        "Sent ${valueBytes.size} B -> ${res.topic}[${res.partition}] @ offset ${res.offset}"
+                    setStatus(
+                        "Sent ${UiKit.formatBytes(valueBytes.size)} to ${res.topic} [partition ${res.partition}] at offset ${res.offset}",
+                        Kind.OK
+                    )
                 }
             } catch (e: Exception) {
                 SwingUtilities.invokeLater {
                     sendButton.isEnabled = true
-                    statusLabel.foreground = JBColor.RED
-                    statusLabel.text = "Send failed: ${e.cause?.message ?: e.message}"
+                    setStatus("Send failed: ${e.cause?.message ?: e.message}", Kind.ERROR)
                 }
             }
         }

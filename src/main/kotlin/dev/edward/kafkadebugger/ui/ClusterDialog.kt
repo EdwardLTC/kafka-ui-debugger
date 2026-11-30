@@ -137,11 +137,13 @@ class ClusterDialog(
             val result = KafkaClientService.testConnection(cfg)
             SwingUtilities.invokeLater {
                 testButton.isEnabled = true
+                testStatusLabel.foreground = if (result.success) UiKit.OK_COLOR else UiKit.ERROR_COLOR
                 testStatusLabel.text = if (result.success) {
                     "Connected (${result.brokerCount} brokers, ${result.latencyMs}ms)"
                 } else {
-                    "Failed: ${result.errorMessage?.take(80)}"
+                    "Failed: ${result.errorMessage?.take(120)}"
                 }
+                testStatusLabel.toolTipText = result.errorMessage
             }
         }
     }

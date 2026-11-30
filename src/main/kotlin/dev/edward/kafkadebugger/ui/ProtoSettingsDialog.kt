@@ -1,6 +1,8 @@
 package dev.edward.kafkadebugger.ui
 
-import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+import com.intellij.openapi.fileChooser.FileChooserDescriptor
+import com.intellij.ui.ToolbarDecorator
+import java.io.File
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
@@ -28,7 +30,10 @@ class ProtoSettingsDialog(private val project: Project) : DialogWrapper(project)
     private val sourcesModel = object : DefaultTableModel(arrayOf("Type", "Path"), 0) {
         override fun isCellEditable(row: Int, column: Int) = false
     }
-    private val sourcesTable = JBTable(sourcesModel)
+    private val sourcesTable = JBTable(sourcesModel).apply {
+        columnModel.getColumn(0).apply { preferredWidth = 160; maxWidth = 240 }
+        emptyText.text = "No schema sources yet"
+    }
 
     private val mappingsModel = object : DefaultTableModel(
         arrayOf("Topic Pattern (exact or *)", "Protobuf Message Full Name", "Strip Confluent Header"), 0
@@ -60,65 +65,45 @@ class ProtoSettingsDialog(private val project: Project) : DialogWrapper(project)
     }
 
     override fun createCenterPanel(): JComponent {
-        val addDirBtn = JButton("+ .proto Dir").apply {
-            addActionListener { addProtoDir() }
-        }
-        val addDescBtn = JButton("+ .desc / .pb").apply {
-            addActionListener { addDescriptorFile() }
-        }
-        val addAvroFileBtn = JButton("+ .avsc File").apply {
-            addActionListener { addAvroFile() }
-        }
-        val addAvroDirBtn = JButton("+ .avsc Dir").apply {
-            addActionListener { addAvroDir() }
-        }
-        val removeSourceBtn = JButton("Remove").apply {
-            addActionListener {
-                val row = sourcesTable.selectedRow
-                if (row >= 0) sourcesModel.removeRow(row)
+        // One "Add" action handles folders and files, and several of them at once. The source type is detected.
+        val sourcesDecorated = ToolbarDecorator.createDecorator(sourcesTable)
+            .setAddAction { addSources() }
+            .setAddActionName("Add folders / files...")
+            .setRemoveAction {
+                val rows = sourcesTable.selectedRows.sortedDescending()
+                rows.forEach { sourcesModel.removeRow(it) }
+                reloadSchemasNow()
             }
-        }
-        val reloadBtn = JButton("Reload Schemas").apply {
-            addActionListener { reloadSchemasNow() }
-        }
+            .disableUpDownActions()
+            .createPanel()
 
-        val sourcesToolbar = JPanel(FlowLayout(FlowLayout.LEFT, 4, 2)).apply {
-            add(addDirBtn)
-            add(addDescBtn)
-            add(addAvroFileBtn)
-            add(addAvroDirBtn)
-            add(removeSourceBtn)
-            add(reloadBtn)
-        }
-
+        val reloadLink = UiKit.link("Reload schemas") { reloadSchemasNow() }
         val sourcesPanel = JPanel(BorderLayout(0, 4)).apply {
-            border = BorderFactory.createTitledBorder("1. Schema Sources (.proto, .desc/.pb, .avsc)")
-            add(sourcesToolbar, BorderLayout.NORTH)
-            add(JBScrollPane(sourcesTable).apply { preferredSize = Dimension(680, 140) }, BorderLayout.CENTER)
-        }
-
-        val addMapBtn = JButton("+ Add Mapping").apply {
-            addActionListener {
-                val types = protoRegistry.getAvailableMessageTypes()
-                val defaultType = types.firstOrNull() ?: "com.example.MyMessage"
-                mappingsModel.addRow(arrayOf<Any?>("my-topic*", defaultType, false))
-            }
-        }
-        val removeMapBtn = JButton("Remove Mapping").apply {
-            addActionListener {
-                val row = mappingsTable.selectedRow
-                if (row >= 0) mappingsModel.removeRow(row)
-            }
-        }
-        val mappingsToolbar = JPanel(FlowLayout(FlowLayout.LEFT, 4, 2)).apply {
-            add(addMapBtn)
-            add(removeMapBtn)
+            border = BorderFactory.createTitledBorder("1. Schema sources")
+            add(JBLabel("Add .proto folders, .avsc folders / files and .desc / .pb descriptor sets. The type is detected automatically.").apply {
+                foreground = JBColor.GRAY
+            }, BorderLayout.NORTH)
+            add(sourcesDecorated.apply { preferredSize = Dimension(680, 150) }, BorderLayout.CENTER)
+            add(reloadLink, BorderLayout.SOUTH)
         }
 
         val mappingsPanel = JPanel(BorderLayout(0, 4)).apply {
-            border = BorderFactory.createTitledBorder("2. Topic -> Protobuf Message Mapping")
-            add(mappingsToolbar, BorderLayout.NORTH)
-            add(JBScrollPane(mappingsTable).apply { preferredSize = Dimension(680, 160) }, BorderLayout.CENTER)
+            border = BorderFactory.createTitledBorder("2. Topic -> message type mapping")
+            add(
+                ToolbarDecorator.createDecorator(mappingsTable)
+                    .setAddAction {
+                        val types = protoRegistry.getAvailableMessageTypes()
+                        val defaultType = types.firstOrNull() ?: "com.example.MyMessage"
+                        mappingsModel.addRow(arrayOf<Any?>("my-topic*", defaultType, false))
+                    }
+                    .setRemoveAction {
+                        if (mappingsTable.isEditing) mappingsTable.cellEditor?.stopCellEditing()
+                        mappingsTable.selectedRows.sortedDescending().forEach { mappingsModel.removeRow(it) }
+                    }
+                    .disableUpDownActions()
+                    .createPanel().apply { preferredSize = Dimension(680, 170) },
+                BorderLayout.CENTER
+            )
         }
 
         return JPanel(BorderLayout(0, 8)).apply {
@@ -130,43 +115,53 @@ class ProtoSettingsDialog(private val project: Project) : DialogWrapper(project)
         }
     }
 
-    private fun addProtoDir() {
-        val desc = FileChooserDescriptorFactory.createSingleFolderDescriptor().apply {
-            title = "Select .proto Root Directory"
+    private fun addSources() {
+        val desc = FileChooserDescriptor(true, true, false, false, false, true).apply {
+            title = "Add Schema Sources"
+            description = "Select .proto / .avsc folders and .avsc / .desc / .pb files (multiple allowed)"
         }
-        FileChooser.chooseFile(desc, project, null) { vf ->
-            sourcesModel.addRow(arrayOf(ProtoSourceType.PROTO_DIR.displayName, vf.path))
+        FileChooser.chooseFiles(desc, project, null) { files ->
+            val warnings = mutableListOf<String>()
+            files.forEach { vf -> detectSources(File(vf.path), warnings).forEach { addSourceRow(it.first, it.second) } }
             reloadSchemasNow()
+            if (warnings.isNotEmpty()) {
+                statusLabel.foreground = UiKit.WARN_COLOR
+                statusLabel.text = warnings.first()
+            }
         }
     }
 
-    private fun addDescriptorFile() {
-        val desc = com.intellij.openapi.fileChooser.FileChooserDescriptor(true, false, false, false, false, false).apply {
-            title = "Select .desc / .pb FileDescriptorSet"
+    private fun addSourceRow(type: ProtoSourceType, path: String) {
+        for (i in 0 until sourcesModel.rowCount) {
+            if (sourcesModel.getValueAt(i, 0) == type.displayName && sourcesModel.getValueAt(i, 1) == path) return
         }
-        FileChooser.chooseFile(desc, project, null) { vf ->
-            sourcesModel.addRow(arrayOf(ProtoSourceType.DESCRIPTOR_SET.displayName, vf.path))
-            reloadSchemasNow()
-        }
+        sourcesModel.addRow(arrayOf(type.displayName, path))
     }
 
-    private fun addAvroFile() {
-        val desc = com.intellij.openapi.fileChooser.FileChooserDescriptor(true, false, false, false, false, false).apply {
-            title = "Select .avsc Avro Schema File"
+    /** Folder -> PROTO_DIR and/or AVRO_DIR depending on what it contains; file -> by extension. */
+    private fun detectSources(f: File, warnings: MutableList<String>): List<Pair<ProtoSourceType, String>> {
+        if (f.isDirectory) {
+            var hasProto = false
+            var hasAvsc = false
+            f.walkTopDown().maxDepth(10).take(20000).forEach { c ->
+                if (c.isFile) {
+                    val n = c.name.lowercase()
+                    if (n.endsWith(".proto")) hasProto = true
+                    if (n.endsWith(".avsc")) hasAvsc = true
+                }
+            }
+            val result = mutableListOf<Pair<ProtoSourceType, String>>()
+            if (hasProto) result.add(ProtoSourceType.PROTO_DIR to f.path)
+            if (hasAvsc) result.add(ProtoSourceType.AVRO_DIR to f.path)
+            if (result.isEmpty()) warnings.add("No .proto or .avsc files found in ${f.name}")
+            return result
         }
-        FileChooser.chooseFile(desc, project, null) { vf ->
-            sourcesModel.addRow(arrayOf(ProtoSourceType.AVRO_FILE.displayName, vf.path))
-            reloadSchemasNow()
-        }
-    }
-
-    private fun addAvroDir() {
-        val desc = FileChooserDescriptorFactory.createSingleFolderDescriptor().apply {
-            title = "Select .avsc Root Directory"
-        }
-        FileChooser.chooseFile(desc, project, null) { vf ->
-            sourcesModel.addRow(arrayOf(ProtoSourceType.AVRO_DIR.displayName, vf.path))
-            reloadSchemasNow()
+        val n = f.name.lowercase()
+        return when {
+            n.endsWith(".avsc") -> listOf(ProtoSourceType.AVRO_FILE to f.path)
+            // A single .proto is resolved relative to its folder, so register that folder as the root.
+            n.endsWith(".proto") -> listOf(ProtoSourceType.PROTO_DIR to (f.parent ?: f.path))
+            else -> listOf(ProtoSourceType.DESCRIPTOR_SET to f.path)
         }
     }
 
