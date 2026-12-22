@@ -14,11 +14,8 @@ import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.util.text.HtmlChunk
 import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.JBColor
-import com.intellij.ui.JBSplitter
-import com.intellij.ui.ToolbarDecorator
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextField
-import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import dev.edward.kafkadebugger.kafka.KafkaClientService
 import dev.edward.kafkadebugger.model.ClusterConfig
@@ -40,8 +37,8 @@ import javax.swing.table.DefaultTableModel
 /**
  * Producer.
  *
- * Layout: wrapping "target" + "encoding" bar, a full-width JSON editor (IDE highlighting) with headers below it,
- * and a sticky footer with the status line and the Send button (Ctrl/Cmd+Enter works from the editor).
+ * Layout: wrapping "target" + "encoding" bar, a full-width payload editor, and a sticky footer with
+ * message details and Send actions (Ctrl/Cmd+Enter works from the editor).
  */
 class ProducerPanel(private val project: Project) : JPanel(BorderLayout()) {
 
@@ -85,14 +82,11 @@ class ProducerPanel(private val project: Project) : JPanel(BorderLayout()) {
     }
 
     private val headersModel = DefaultTableModel(arrayOf("Header", "Value"), 0)
-    private val headersTable = JBTable(headersModel).apply {
-        rowHeight = JBUI.scale(22)
-        emptyText.text = "No headers"
-    }
 
     private val payloadView = CodeView(project, editable = true, extension = "json").apply {
         text = "{\n  \"id\": \"123\",\n  \"status\": \"CREATED\"\n}"
     }
+    private val messageDetailsButton = JButton("Message details...")
     private val sendButton = JButton("Send", AllIcons.Actions.Execute).apply {
         setToolTipText(HtmlChunk.text("Send message (Ctrl/Cmd+Enter in the payload editor)"))
     }
@@ -133,43 +127,25 @@ class ProducerPanel(private val project: Project) : JPanel(BorderLayout()) {
             add(payloadView, BorderLayout.CENTER)
         }
 
-        val headersPanel = JPanel(BorderLayout()).apply {
-            add(UiKit.sectionTitle("Headers"), BorderLayout.NORTH)
-            add(
-                ToolbarDecorator.createDecorator(headersTable)
-                    .setAddAction { headersModel.addRow(arrayOf("", "")) }
-                    .setRemoveAction {
-                        if (headersTable.isEditing) headersTable.cellEditor?.stopCellEditing()
-                        val row = headersTable.selectedRow
-                        if (row >= 0) headersModel.removeRow(row)
-                    }
-                    .disableUpDownActions()
-                    .createPanel(),
-                BorderLayout.CENTER
-            )
-        }
-
-        // Headers sit below the payload (full width) so the editor is never squeezed by a side column.
-        val splitter = JBSplitter(true, 0.72f).apply {
-            setHonorComponentsMinimumSize(false)
-            firstComponent = payloadPanel
-            secondComponent = headersPanel
-        }
-
         val footer = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
             border = UiKit.compound(UiKit.topBorder(), JBUI.Borders.empty(4, 8))
             add(statusLabel, BorderLayout.CENTER)
-            add(sendButton, BorderLayout.EAST)
+            add(JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0)).apply {
+                isOpaque = false
+                add(messageDetailsButton)
+                add(sendButton)
+            }, BorderLayout.EAST)
         }
 
         add(topPanel, BorderLayout.NORTH)
-        add(splitter, BorderLayout.CENTER)
+        add(payloadPanel, BorderLayout.CENTER)
         add(footer, BorderLayout.SOUTH)
     }
 
     private fun wireListeners() {
         formatCombo.addActionListener { updateProtoFieldState() }
         protoTypeCombo.addActionListener { autoSuggestFormat() }
+        messageDetailsButton.addActionListener { showMessageDetails() }
         sendButton.addActionListener { send() }
 
         object : DumbAwareAction() {
@@ -194,6 +170,24 @@ class ProducerPanel(private val project: Project) : JPanel(BorderLayout()) {
     }
 
     private enum class Kind { INFO, OK, ERROR }
+
+    private fun showMessageDetails() {
+        val initialHeaders = (0 until headersModel.rowCount).map { row ->
+            headersModel.getValueAt(row, 0)?.toString().orEmpty() to
+                    headersModel.getValueAt(row, 1)?.toString().orEmpty()
+        }
+        val details = listOf(
+            "Topic" to (topicCombo.selectedItem?.toString()?.trim()?.ifEmpty { "Not selected" } ?: "Not selected"),
+            "Partition" to partitionField.text.trim().ifEmpty { "Auto" },
+            "Key" to keyField.text.ifEmpty { "<none>" },
+            "Format" to (formatCombo.selectedItem as? PayloadFormat)?.label.orEmpty()
+        )
+        val dialog = ProducerMessageDetailsDialog(project, details, initialHeaders)
+        if (dialog.showAndGet()) {
+            headersModel.rowCount = 0
+            dialog.headers.forEach { (key, value) -> headersModel.addRow(arrayOf(key, value)) }
+        }
+    }
 
     private fun formatJson() {
         try {
@@ -309,8 +303,6 @@ class ProducerPanel(private val project: Project) : JPanel(BorderLayout()) {
             setStatus("Topic is required.", Kind.ERROR)
             return
         }
-
-        if (headersTable.isEditing) headersTable.cellEditor?.stopCellEditing()
 
         val partitionText = partitionField.text.trim()
         val partition: Int? = if (partitionText.equals("Auto", ignoreCase = true) || partitionText.isEmpty()) {

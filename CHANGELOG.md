@@ -4,6 +4,23 @@
 
 ## Unreleased
 
+## 1.0.3
+
+### Added
+
+- **Message Inspection**:
+    - Open selected message details in a dialog, including a dialog-level **Decode as** selector.
+    - Configure producer message headers and inspect message metadata in a dedicated dialog.
+
+### Changed
+
+- Expanded the Producer payload editor by moving header configuration into the message details dialog.
+
+### Fixed
+
+- Removed deprecated and experimental IntelliJ Platform API usages reported by Plugin Verifier.
+- Updated Protobuf JSON printing to use the current default-field API.
+
 ## 1.0.2
 
 ### Added

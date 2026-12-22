@@ -44,8 +44,7 @@ import javax.swing.tree.DefaultTreeModel
 /**
  * Message debugger.
  *
- * Layout: a wrapping query bar (never clips), a message table with its own filter bar, and a detail pane
- * (metadata chips + IDE editor with JSON highlighting) that can sit below or beside the table.
+ * Layout: a wrapping query bar, a message table with its own filter bar, and a dialog for message details.
  */
 class ConsumerPanel(
     private val project: Project,
@@ -97,9 +96,13 @@ class ConsumerPanel(
     private val protoTypeCombo = ComboBox<String>().apply {
         preferredSize = Dimension(JBUI.scale(260), preferredSize.height)
     }
+    private val detailProtoTypeCombo = ComboBox<String>().apply {
+        preferredSize = Dimension(JBUI.scale(260), preferredSize.height)
+    }
     private val stripConfluentCheck = JBCheckBox("Strip Confluent header", false).apply {
         setToolTipText(HtmlChunk.text("Strip the 5-byte Confluent Schema Registry wire header before decoding"))
     }
+    private var refreshingProtoTypes = false
 
     // ---- Table bar ----
     private val filterField = JBTextField(22).apply {
@@ -108,8 +111,7 @@ class ConsumerPanel(
     private val countLabel = JBLabel("0 messages").apply { foreground = JBColor.GRAY }
     private val autoScrollCheck = JBCheckBox("Auto-scroll", true)
     private val statusLabel = JBLabel("Ready.").apply { foreground = JBColor.GRAY }
-    private var detailAtBottom = false
-    private val layoutLink = UiKit.link("Detail: right") { toggleDetailPosition() }
+    private val inspectButton = JButton("Inspect").apply { isEnabled = false }
 
     private val timeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
         .withZone(ZoneId.systemDefault())
@@ -168,7 +170,7 @@ class ConsumerPanel(
         }
     }
 
-    // ---- Detail pane ----
+    // ---- Message detail dialog content ----
     private val metaPanel =
         JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(14), JBUI.scale(2))).apply { isOpaque = false }
     private val decodedView = CodeView(project, editable = false, extension = "json")
@@ -191,9 +193,7 @@ class ConsumerPanel(
     private val copyValueLink = UiKit.link("Copy value") { copyValue() }
     private val copyKeyLink = UiKit.link("Copy key") { copyKey() }
     private val replayLink = UiKit.link("Replay in Producer") { replaySelectedMessage() }
-    private val popOutLink = UiKit.link("Pop out") { popOutSelected() }
-
-    private lateinit var splitter: JBSplitter
+    private lateinit var detailPanel: JPanel
 
     init {
         refreshProtoTypesCombo()
@@ -229,10 +229,10 @@ class ConsumerPanel(
             border = JBUI.Borders.empty(0, 4)
             add(filterField)
             add(countLabel)
+            add(inspectButton)
             add(UiKit.labeled("Decode as", protoTypeCombo))
             add(stripConfluentCheck)
             add(autoScrollCheck)
-            add(layoutLink)
             add(statusLabel)
         }
         val tablePanel = JPanel(BorderLayout()).apply {
@@ -252,7 +252,7 @@ class ConsumerPanel(
             }
         }
 
-        // Detail pane: one compact row of view switches + actions, one row of metadata, then the content fills the rest.
+        // Message details: view switches and actions above metadata and the selected content.
         val views = listOf(
             Triple("decoded", "Decoded", decodedView as JComponent),
             Triple("tree", "Tree", JBScrollPane(protoTree) as JComponent),
@@ -276,10 +276,10 @@ class ConsumerPanel(
 
         val actions = JPanel(FlowLayout(FlowLayout.LEFT, gap, 0)).apply {
             isOpaque = false
+            add(UiKit.labeled("Decode as", detailProtoTypeCombo))
             add(copyValueLink)
             add(copyKeyLink)
             add(replayLink)
-            add(popOutLink)
             add(wrapCheck)
         }
         val viewBar = JPanel(WrapLayout(FlowLayout.LEFT, gap, JBUI.scale(3))).apply {
@@ -292,26 +292,13 @@ class ConsumerPanel(
             add(viewBar, BorderLayout.NORTH)
             add(metaPanel, BorderLayout.CENTER)
         }
-        val detailPanel = JPanel(BorderLayout()).apply {
+        detailPanel = JPanel(BorderLayout()).apply {
             add(detailHeader, BorderLayout.NORTH)
             add(viewHost, BorderLayout.CENTER)
         }
 
-        splitter = JBSplitter(false, 0.5f).apply {
-            setHonorComponentsMinimumSize(false)
-            firstComponent = tablePanel
-            secondComponent = detailPanel
-        }
-
         add(queryBar, BorderLayout.NORTH)
-        add(splitter, BorderLayout.CENTER)
-    }
-
-    private fun toggleDetailPosition() {
-        detailAtBottom = !detailAtBottom
-        splitter.orientation = detailAtBottom
-        splitter.proportion = if (detailAtBottom) 0.45f else 0.5f
-        layoutLink.text = if (detailAtBottom) "Detail: bottom" else "Detail: right"
+        add(tablePanel, BorderLayout.CENTER)
     }
 
     private fun modeLabel(mode: ConsumeMode): String = when (mode) {
@@ -332,9 +319,22 @@ class ConsumerPanel(
             resetData()
             setStatus("Cleared.")
         }
+        inspectButton.addActionListener { inspectSelectedMessage() }
         modeCombo.addActionListener { updateParamField() }
         topicCombo.addActionListener { applyTopicMapping() }
-        protoTypeCombo.addActionListener { redecodeVisibleMessages() }
+        protoTypeCombo.addActionListener {
+            if (!refreshingProtoTypes) {
+                if (detailProtoTypeCombo.selectedItem != protoTypeCombo.selectedItem) {
+                    detailProtoTypeCombo.selectedItem = protoTypeCombo.selectedItem
+                }
+                redecodeVisibleMessages()
+            }
+        }
+        detailProtoTypeCombo.addActionListener {
+            if (!refreshingProtoTypes && protoTypeCombo.selectedItem != detailProtoTypeCombo.selectedItem) {
+                protoTypeCombo.selectedItem = detailProtoTypeCombo.selectedItem
+            }
+        }
         stripConfluentCheck.addActionListener { redecodeVisibleMessages() }
         wrapCheck.addActionListener {
             listOf(decodedView, keyView, rawView, hexView).forEach { it.setSoftWrap(wrapCheck.isSelected) }
@@ -350,11 +350,14 @@ class ConsumerPanel(
             val viewRow = messageTable.selectedRow
             if (viewRow < 0) return@addListSelectionListener
             val modelRow = messageTable.convertRowIndexToModel(viewRow)
-            filteredIdx.getOrNull(modelRow)?.let { showRecordDetail(it) }
+            filteredIdx.getOrNull(modelRow)?.let {
+                selectedIdx = it
+                inspectButton.isEnabled = true
+            }
         }
         messageTable.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
-                if (e.clickCount == 2 && SwingUtilities.isLeftMouseButton(e)) popOutSelected()
+                if (e.clickCount == 2 && SwingUtilities.isLeftMouseButton(e)) inspectSelectedMessage()
             }
         })
         UiKit.installPopup(
@@ -366,12 +369,12 @@ class ConsumerPanel(
         ) {
             if (selectedIdx == null) emptyList()
             else listOf(
+                "Inspect message" to { inspectSelectedMessage() },
+                null,
                 "Copy value" to { copyValue() },
                 "Copy key" to { copyKey() },
                 "Copy offset" to { copyText(allRecords[selectedIdx!!].offset.toString()) },
-                null,
                 "Replay in Producer" to { replaySelectedMessage() },
-                "Pop out" to { popOutSelected() }
             )
         }
     }
@@ -427,12 +430,18 @@ class ConsumerPanel(
 
     fun refreshProtoTypesCombo() {
         val prev = protoTypeCombo.selectedItem?.toString()
-        protoTypeCombo.removeAllItems()
-        protoTypeCombo.addItem(AUTO_SCHEMA)
-        protoRegistry.getAvailableMessageTypes().forEach { protoTypeCombo.addItem(it) }
-        if (prev != null) {
-            protoTypeCombo.selectedItem = prev
+        val types = listOf(AUTO_SCHEMA) + protoRegistry.getAvailableMessageTypes()
+        refreshingProtoTypes = true
+        try {
+            listOf(protoTypeCombo, detailProtoTypeCombo).forEach { combo ->
+                combo.removeAllItems()
+                types.forEach { combo.addItem(it) }
+                combo.selectedItem = prev?.takeIf { it in types } ?: AUTO_SCHEMA
+            }
+        } finally {
+            refreshingProtoTypes = false
         }
+        if (allRecords.isNotEmpty()) redecodeVisibleMessages()
     }
 
     fun stopConsume() {
@@ -593,7 +602,10 @@ class ConsumerPanel(
             previews.add(previewOf(d))
         }
         applyFilter()
-        selectedIdx?.let { showRecordDetail(it) }
+        selectedIdx?.let {
+            showRecordDetail(it)
+            inspectButton.isEnabled = true
+        }
     }
 
     private fun applyFilter() {
@@ -626,10 +638,8 @@ class ConsumerPanel(
 
     private fun showNothingSelected() {
         selectedIdx = null
+        inspectButton.isEnabled = false
         metaPanel.removeAll()
-        metaPanel.add(UiKit.chip("", "Select a message to inspect", SimpleTextAttributes.GRAYED_ATTRIBUTES))
-        metaPanel.revalidate()
-        metaPanel.repaint()
         decodedView.text = ""
         rawView.text = ""
         hexView.text = ""
@@ -637,7 +647,7 @@ class ConsumerPanel(
         headersTableModel.rowCount = 0
         viewButtons[VIEW_KEY]?.text = "Key & Headers"
         protoTree.model = DefaultTreeModel(DefaultMutableTreeNode("Select a message to inspect"))
-        listOf(copyValueLink, copyKeyLink, replayLink, popOutLink).forEach { it.isEnabled = false }
+        listOf(copyValueLink, copyKeyLink, replayLink).forEach { it.isEnabled = false }
     }
 
     private fun showRecordDetail(idx: Int) {
@@ -645,7 +655,7 @@ class ConsumerPanel(
         val decoded = decodedList.getOrNull(idx) ?: return
         selectedIdx = idx
 
-        // Metadata: every fact is visible at once and wraps if the pane is narrow.
+        // Metadata: every fact is visible at once and wraps when needed.
         metaPanel.removeAll()
         metaPanel.add(UiKit.chip("Partition", rec.partition.toString()))
         metaPanel.add(UiKit.chip("Offset", rec.offset.toString()))
@@ -691,7 +701,6 @@ class ConsumerPanel(
         copyValueLink.isEnabled = true
         copyKeyLink.isEnabled = key != null
         replayLink.isEnabled = true
-        popOutLink.isEnabled = true
     }
 
     private fun toSwingTreeNode(node: ProtoTreeNode): DefaultMutableTreeNode {
@@ -717,13 +726,14 @@ class ConsumerPanel(
         copyText(allRecords[idx].keyAsUtf8().orEmpty())
     }
 
-    private fun popOutSelected() {
+    private fun inspectSelectedMessage() {
         val idx = selectedIdx ?: return
         val rec = allRecords[idx]
-        MessageViewerDialog(
+        showRecordDetail(idx)
+        MessageDetailDialog(
             project,
             "${rec.topic} [${rec.partition}] @ ${rec.offset}",
-            decodedList[idx].prettyJson
+            detailPanel
         ).show()
     }
 

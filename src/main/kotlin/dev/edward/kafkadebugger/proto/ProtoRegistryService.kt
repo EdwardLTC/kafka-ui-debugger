@@ -30,7 +30,7 @@ class ProtoRegistryService {
 
     private val gson = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
     private val jsonPrinter = JsonFormat.printer()
-        .includingDefaultValueFields()
+        .alwaysPrintFieldsWithNoPresence()
         .preservingProtoFieldNames()
     private val jsonParser = JsonFormat.parser().ignoringUnknownFields()
 

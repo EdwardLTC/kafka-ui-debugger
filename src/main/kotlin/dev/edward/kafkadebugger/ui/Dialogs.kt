@@ -4,16 +4,20 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.ValidationInfo
+import com.intellij.ui.ToolbarDecorator
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBRadioButton
 import com.intellij.ui.components.JBTextField
+import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.JBUI
 import java.awt.BorderLayout
 import java.awt.Dimension
+import java.awt.GridLayout
 import javax.swing.ButtonGroup
 import javax.swing.JComponent
 import javax.swing.JPanel
+import javax.swing.table.DefaultTableModel
 
 /** One dialog instead of three chained input prompts. */
 class CreateTopicDialog(project: Project) : DialogWrapper(project) {
@@ -105,26 +109,84 @@ class ResetOffsetsDialog(
         if (selectedTopic.isBlank()) ValidationInfo("Select a topic", topicCombo) else null
 }
 
-/** Pop-out viewer for a single message: a big, resizable editor for payloads that do not fit the bottom pane. */
-class MessageViewerDialog(
+/** Full inspector for one Kafka message. */
+class MessageDetailDialog(
     project: Project,
     dialogTitle: String,
-    private val content: String
-) : DialogWrapper(project, false) {
-
-    private val view = CodeView(project, editable = false)
+    private val content: JComponent
+) : DialogWrapper(project) {
 
     init {
         title = dialogTitle
-        setModal(false)
         init()
-        view.text = content
     }
 
     override fun createCenterPanel(): JComponent = JPanel(BorderLayout()).apply {
-        preferredSize = Dimension(JBUI.scale(820), JBUI.scale(560))
-        add(view, BorderLayout.CENTER)
+        preferredSize = Dimension(JBUI.scale(1000), JBUI.scale(700))
+        add(content, BorderLayout.CENTER)
     }
 
-    override fun getDimensionServiceKey(): String = "dev.edward.kafkadebugger.MessageViewerDialog"
+    override fun getDimensionServiceKey(): String = "dev.edward.kafkadebugger.MessageDetailDialog"
+}
+
+/** Message metadata and editable headers for a message being produced. */
+class ProducerMessageDetailsDialog(
+    project: Project,
+    private val messageInfo: List<Pair<String, String>>,
+    initialHeaders: List<Pair<String, String>>
+) : DialogWrapper(project) {
+
+    private val headersModel = DefaultTableModel(arrayOf("Header", "Value (UTF-8)"), 0)
+    private val headersTable = JBTable(headersModel).apply {
+        rowHeight = JBUI.scale(22)
+        emptyText.text = "No headers"
+    }
+
+    val headers: List<Pair<String, String>>
+        get() = (0 until headersModel.rowCount).map { row ->
+            headersModel.getValueAt(row, 0)?.toString().orEmpty() to
+                    headersModel.getValueAt(row, 1)?.toString().orEmpty()
+        }
+
+    init {
+        initialHeaders.forEach { (key, value) -> headersModel.addRow(arrayOf(key, value)) }
+        title = "Message Details"
+        init()
+    }
+
+    override fun getPreferredFocusedComponent(): JComponent = headersTable
+
+    override fun doOKAction() {
+        if (headersTable.isEditing) headersTable.cellEditor?.stopCellEditing()
+        super.doOKAction()
+    }
+
+    override fun createCenterPanel(): JComponent {
+        val infoPanel = JPanel(GridLayout(0, 2, JBUI.scale(12), JBUI.scale(4))).apply {
+            messageInfo.forEach { (label, value) ->
+                add(JBLabel("$label:"))
+                add(JBLabel(value))
+            }
+        }
+        val headersPanel = JPanel(BorderLayout()).apply {
+            add(UiKit.sectionTitle("Headers"), BorderLayout.NORTH)
+            add(
+                ToolbarDecorator.createDecorator(headersTable)
+                    .setAddAction { headersModel.addRow(arrayOf("", "")) }
+                    .setRemoveAction {
+                        val row = headersTable.selectedRow
+                        if (row >= 0) headersModel.removeRow(headersTable.convertRowIndexToModel(row))
+                    }
+                    .disableUpDownActions()
+                    .createPanel(),
+                BorderLayout.CENTER
+            )
+        }
+        return JPanel(BorderLayout(0, JBUI.scale(8))).apply {
+            border = JBUI.Borders.empty(4)
+            preferredSize = Dimension(JBUI.scale(620), JBUI.scale(420))
+            add(infoPanel, BorderLayout.NORTH)
+            add(headersPanel, BorderLayout.CENTER)
+        }
+    }
 }
